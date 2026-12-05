@@ -205,7 +205,16 @@ class CurrencyWidget(GlassCard):
         combo = QComboBox()
         combo.blockSignals(True)
         for code in CONVERT_CODES:
-            combo.addItem(f"{code} · {CURRENCY_NAMES[code]}", code)
+            combo.addItem(code, code)
+            combo.setItemData(
+                combo.count() - 1,
+                CURRENCY_NAMES[code],
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(4)
         combo.blockSignals(False)
         combo.currentIndexChanged.connect(self._recalculate)
         return combo
