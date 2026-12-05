@@ -1,13 +1,18 @@
-"""Цены на недвижимость: живые объявления Яндекс Недвижимости."""
+"""Цены на недвижимость: живые объявления с резервным источником.
+
+Основной источник — Яндекс Недвижимость. Если он отдаёт капчу/403 или
+вёрстка изменилась, виджет автоматически пробует мобильный Яндекс, затем
+Этажи/Росриэлт. Данные не подставляются из демо-массивов: при отсутствии
+сети показывается последний успешный кэш и явная ошибка.
+"""
 
 import json
 import re
-import urllib.request
 from datetime import datetime
 from statistics import mean
 
-from liquid_api import GlassCard, MiniChart
-from PyQt6.QtCore import QSettings, QThread, QTimer, pyqtSignal
+from liquid_api import GlassCard, MiniChart, TextFetcher
+from PyQt6.QtCore import QSettings, QTimer
 from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton
 
 WIDGET_ID = "real_estate"
@@ -15,62 +20,100 @@ WIDGET_NAME = "Цены на недвижимость"
 DEFAULT_SIZE = (400, 320)
 MIN_SIZE = (300, 240)
 
-NEW_URL = "https://realty.yandex.ru/chelyabinsk/kupit/kvartira/novostroyki/"
-OLD_URL = "https://realty.yandex.ru/chelyabinsk/kupit/kvartira/vtorichniy-rynok/"
-USER_AGENT = (
+CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 )
 
+# Первый URL — основной, второй — мобильный Яндекс, третий — независимый
+# резерв Этажи/Росриэлт. Для вторички те же три уровня.
+NEW_URLS = (
+    "https://realty.yandex.ru/chelyabinsk/kupit/kvartira/novostroyki/",
+    "https://m.realty.yandex.ru/chelyabinsk/kupit/kvartira/novostroyki/",
+    "https://chel.etagi.com/zastr/",
+)
+OLD_URLS = (
+    "https://realty.yandex.ru/chelyabinsk/kupit/kvartira/vtorichniy-rynok/",
+    "https://m.realty.yandex.ru/chelyabinsk/kupit/kvartira/vtorichniy-rynok/",
+    "https://chel.etagi.com/vtorichnoe/",
+)
 
-def _fetch_page(url: str) -> dict:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=25) as response:
-        html = response.read().decode("utf-8", "replace")
 
+def _parse_yandex(html: str) -> dict:
+    """Достаёт цены и площади из начального JSON-состояния Яндекса."""
     prices = [
         int(value)
-        for value in re.findall(r'"price":\{"currency":"RUR","value":(\d+)', html)
+        for value in re.findall(
+            r'"price":\{"currency":"RUR","value":(\d+)', html
+        )
     ]
+    if not prices:
+        prices = [
+            int(value)
+            for value in re.findall(
+                r'"price":\{"value":(\d+),"currency":"RUR"', html
+            )
+        ]
     areas = [
         float(value)
         for value in re.findall(r'"area":\{"value":([\d.]+)', html)
     ]
-    if not prices:
-        raise ValueError("no offers")
-
-    square_meters = [
-        price / area
+    pairs = [
+        (price, area)
         for price, area in zip(prices, areas)
-        if area > 1
+        if area > 1 and price > 0
     ]
-    if not square_meters:
-        raise ValueError("no area")
+    if not pairs:
+        raise ValueError("Яндекс: в ответе нет объявлений")
 
+    square_meters = [price / area for price, area in pairs]
     count_match = re.search(r'"offerCount":(\d+)', html)
     return {
-        "avg_price": mean(prices),
+        "avg_price": mean(price for price, _area in pairs),
         "avg_sqm": mean(square_meters),
         "min_sqm": min(square_meters),
         "max_sqm": max(square_meters),
-        "sample": len(prices),
+        "sample": len(pairs),
         "count": int(count_match.group(1)) if count_match else 0,
+        "source": "Яндекс Недвижимость",
     }
 
 
-class _RealEstateWorker(QThread):
-    ready = pyqtSignal(dict, str)
-    failed = pyqtSignal(str)
+def _parse_etagi(html: str) -> dict:
+    """Резервный источник: карточки Этажи/Росриэлт с ценой за м²."""
+    prices = [
+        float(value)
+        for value in re.findall(r'"price_m2":"?([\d.]+)"?', html)
+    ]
+    prices = [value for value in prices if value > 10_000]
+    if len(prices) < 3:
+        raise ValueError("Этажи: в ответе нет цен за м²")
 
-    def run(self) -> None:
-        try:
-            data = {
-                "new": _fetch_page(NEW_URL),
-                "old": _fetch_page(OLD_URL),
-            }
-            self.ready.emit(data, datetime.now().isoformat(timespec="minutes"))
-        except Exception as exc:  # noqa: BLE001 — вёрстка/сеть могут меняться
-            self.failed.emit(str(exc))
+    # На странице есть основной список и похожие объекты. Первые 30 значений
+    # относятся к текущей выдаче, остальные могут дублировать её.
+    prices = prices[:30]
+    count_match = re.search(
+        r'data-testid="flats_listing_objects_count"[^>]*>([^<]+)', html
+    )
+    count = 0
+    if count_match:
+        digits = re.sub(r"\D", "", count_match.group(1))
+        count = int(digits) if digits else 0
+    return {
+        "avg_price": 0,
+        "avg_sqm": mean(prices),
+        "min_sqm": min(prices),
+        "max_sqm": max(prices),
+        "sample": len(prices),
+        "count": count,
+        "source": "Этажи / Росриэлт",
+    }
+
+
+PARSERS = {
+    "yandex": _parse_yandex,
+    "etagi": _parse_etagi,
+}
 
 
 class RealEstateWidget(GlassCard):
@@ -80,9 +123,13 @@ class RealEstateWidget(GlassCard):
         super().__init__("Цены на недвижимость", parent)
         self.body.setSpacing(7)
         self._settings = QSettings("LiquidGlass", "Dashboard")
-        self._worker = None
         self._data: dict = {}
         self._history: list[dict] = []
+        self._queue: list[tuple[str, str, str]] = []
+        self._current_kind = ""
+        self._partial: dict[str, dict] = {}
+        self._last_error = ""
+        self._loading = False
 
         top = QHBoxLayout()
         top.setSpacing(6)
@@ -124,10 +171,14 @@ class RealEstateWidget(GlassCard):
         self._chart.setMinimumHeight(90)
         self.body.addWidget(self._chart, 1)
 
-        self._hint = QLabel("Яндекс Недвижимость · Челябинск · средняя по объявлениям")
+        self._hint = QLabel("Живые объявления · Челябинск · средняя цена за м²")
         self._hint.setObjectName("caption")
         self._hint.setWordWrap(True)
         self.body.addWidget(self._hint)
+
+        self._fetcher = TextFetcher(self)
+        self._fetcher.text_ready.connect(self._on_text)
+        self._fetcher.failed.connect(self._on_failed)
 
         self._load_cache()
         self._timer = QTimer(self)
@@ -158,17 +209,63 @@ class RealEstateWidget(GlassCard):
             self._updated.setText("Последние данные")
 
     def _refresh(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._loading:
             return
+        self._partial = {}
+        self._last_error = ""
+        self._queue = [
+            ("new", url, "yandex" if "yandex" in url else "etagi")
+            for url in NEW_URLS
+        ] + [
+            ("old", url, "yandex" if "yandex" in url else "etagi")
+            for url in OLD_URLS
+        ]
         self._updated.setText("Обновление…")
-        self._worker = _RealEstateWorker(self)
-        self._worker.ready.connect(self._apply)
-        self._worker.failed.connect(self._failed)
-        self._worker.finished.connect(self._worker_done)
-        self._worker.start()
+        self._next_request()
 
-    def _worker_done(self) -> None:
-        self._worker = None
+    def _next_request(self) -> None:
+        while self._queue:
+            kind, url, parser_name = self._queue.pop(0)
+            if kind in self._partial:
+                continue
+            self._current_kind = kind
+            self._loading = True
+            self._fetcher.get(
+                url,
+                timeout_ms=25_000,
+                user_agent=CHROME_UA,
+            )
+            self._last_parser = parser_name
+            return
+        self._loading = False
+        self._finish()
+
+    def _on_text(self, text: str) -> None:
+        if not self._loading:
+            return
+        parser = PARSERS.get(getattr(self, "_last_parser", "yandex"), _parse_yandex)
+        try:
+            self._partial[self._current_kind] = parser(text)
+        except (ValueError, TypeError) as exc:
+            self._last_error = str(exc)
+        self._loading = False
+        self._next_request()
+
+    def _on_failed(self, message: str) -> None:
+        if not self._loading:
+            return
+        self._last_error = message
+        self._loading = False
+        self._next_request()
+
+    def _finish(self) -> None:
+        if "new" in self._partial and "old" in self._partial:
+            self._apply(
+                {"new": self._partial["new"], "old": self._partial["old"]},
+                datetime.now().isoformat(timespec="minutes"),
+            )
+        else:
+            self._failed(self._last_error or "Источники не вернули данные")
 
     def _apply(self, data: dict, updated: str) -> None:
         self._data = data
@@ -195,33 +292,38 @@ class RealEstateWidget(GlassCard):
         old = self._data["old"]
         self._new_value.setText(self._price(new["avg_sqm"]))
         self._old_value.setText(self._price(old["avg_sqm"]))
-        self._new_detail.setText(
-            f"{new['sample']} объявл. · {new['count']:,} всего".replace(",", " ")
-        )
-        self._old_detail.setText(
-            f"{old['sample']} объявл. · {old['count']:,} всего".replace(",", " ")
-        )
+        self._new_detail.setText(self._detail(new))
+        self._old_detail.setText(self._detail(old))
+        sources = {
+            new.get("source", "Яндекс Недвижимость"),
+            old.get("source", "Яндекс Недвижимость"),
+        }
+        source = " + ".join(sorted(sources))
         if len(self._history) < 2:
             self._chart.set_series(
                 [
                     {
                         "label": "Новостройки",
-                        "values": [new.get("min_sqm", new["avg_sqm"]), new.get("max_sqm", new["avg_sqm"])],
+                        "values": [
+                            new.get("min_sqm", new["avg_sqm"]),
+                            new.get("max_sqm", new["avg_sqm"]),
+                        ],
                         "color": "#7DD3FC",
                         "fill": True,
                     },
                     {
                         "label": "Вторичка",
-                        "values": [old.get("min_sqm", old["avg_sqm"]), old.get("max_sqm", old["avg_sqm"])],
+                        "values": [
+                            old.get("min_sqm", old["avg_sqm"]),
+                            old.get("max_sqm", old["avg_sqm"]),
+                        ],
                         "color": "#FCD34D",
                     },
                 ],
                 labels=["мин", "макс"],
                 show_legend=True,
             )
-            self._hint.setText(
-                "Яндекс Недвижимость · Челябинск · диапазон цен по объявлениям"
-            )
+            self._hint.setText(f"{source} · Челябинск · диапазон цен по объявлениям")
             return
         self._chart.set_series(
             [
@@ -240,7 +342,15 @@ class RealEstateWidget(GlassCard):
             labels=[item["date"][5:10] for item in self._history],
             show_legend=True,
         )
-        self._hint.setText("Яндекс Недвижимость · Челябинск · средняя по объявлениям")
+        self._hint.setText(f"{source} · Челябинск · средняя по объявлениям")
+
+    @staticmethod
+    def _detail(item: dict) -> str:
+        sample = int(item.get("sample", 0))
+        count = int(item.get("count", 0))
+        if count:
+            return f"{sample} объявл. · {count:,} всего".replace(",", " ")
+        return f"{sample} объявл."
 
     @staticmethod
     def _price(value: float) -> str:
@@ -251,7 +361,7 @@ class RealEstateWidget(GlassCard):
         if self._data:
             self._updated.setText("Нет соединения · последние данные")
         else:
-            self._updated.setText("Нет данных Яндекс Недвижимости")
+            self._updated.setText("Нет данных источников")
         self._updated.setToolTip(message)
 
 

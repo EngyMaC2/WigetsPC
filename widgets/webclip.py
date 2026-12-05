@@ -10,10 +10,9 @@ import ctypes
 import os
 import sys
 from ctypes import wintypes
-from datetime import datetime
 
 from liquid_api import GlassCard, GlassCheckBox
-from PyQt6.QtCore import QPoint, QRect, QSettings, Qt, QTimer
+from PyQt6.QtCore import QPoint, QRect, QSettings, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QDialog,
@@ -368,6 +367,49 @@ class RegionSelectorDialog(QDialog):
         super().accept()
 
 
+class _CaptureWorker(QThread):
+    """Непрерывно снимает окно в фоне, чтобы не блокировать интерфейс."""
+
+    frame_ready = pyqtSignal(QImage)
+    state_changed = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, hwnd: int, crop: QRect, parent=None):
+        super().__init__(parent)
+        self._hwnd = int(hwnd)
+        self._crop = QRect(crop)
+        self._last_state = ""
+
+    def _state(self, text: str) -> None:
+        if text != self._last_state:
+            self._last_state = text
+            self.state_changed.emit(text)
+
+    def run(self) -> None:
+        while not self.isInterruptionRequested():
+            if not win32gui.IsWindow(self._hwnd):
+                self.failed.emit("Окно закрыто. Выберите другое.")
+                return
+            image = capture_window(self._hwnd)
+            if image is None:
+                if win32gui.IsIconic(self._hwnd):
+                    self._state("Свернуто · последний кадр")
+                else:
+                    self._state("Нет нового кадра · последний")
+            else:
+                crop = self._crop.intersected(
+                    QRect(0, 0, image.width(), image.height())
+                )
+                if crop.isEmpty():
+                    self.failed.emit("Фрагмент вне окна. Выберите его заново.")
+                    return
+                self.frame_ready.emit(image.copy(crop))
+                self._state("Прямой эфир")
+            # 30 мс — примерно 30 кадров/с; при этом PrintWindow успевает
+            # отрисовать кадр и не загружает CPU на 100%.
+            self.msleep(30)
+
+
 class WebClipWidget(GlassCard):
     """Показывает выбранный фрагмент другого окна, даже если оно свёрнуто."""
 
@@ -423,16 +465,14 @@ class WebClipWidget(GlassCard):
         self.body.addWidget(self._preview, 1)
 
         self._hint = QLabel(
-            "Снимок берётся через PrintWindow. Для свёрнутого окна "
-            "показывается последний удачный кадр."
+            "Непрерывный захват через PrintWindow (~30 кадров/с). "
+            "Для свёрнутого окна показывается последний удачный кадр."
         )
         self._hint.setObjectName("caption")
         self._hint.setWordWrap(True)
         self.body.addWidget(self._hint)
 
-        self._timer = QTimer(self)
-        self._timer.setInterval(1000)
-        self._timer.timeout.connect(self._tick)
+        self._worker: _CaptureWorker | None = None
         if not WINDOW_CAPTURE_AVAILABLE:
             self._status.setText("Захват окон доступен только в Windows")
             self._window_button.setEnabled(False)
@@ -478,6 +518,7 @@ class WebClipWidget(GlassCard):
         selected = dialog.selected_window()
         if selected is None:
             return
+        self._stop_capture()
         self._hwnd, self._title = selected
         self._settings.setValue("widgets/webclip/hwnd", self._hwnd)
         self._settings.setValue("widgets/webclip/title", self._title)
@@ -491,26 +532,63 @@ class WebClipWidget(GlassCard):
         if not self._hwnd:
             self._status.setText("Сначала выберите окно")
             return
+        was_tracking = self._track.isChecked()
+        self._stop_capture()
         image = capture_window(self._hwnd)
         if image is None:
             self._status.setText("Не удалось получить кадр. Разверните окно и повторите.")
+            if was_tracking and not self._crop.isEmpty():
+                self._start_capture()
             return
         dialog = RegionSelectorDialog(image, self._title, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            if was_tracking and not self._crop.isEmpty():
+                self._start_capture()
             return
         crop = dialog.selected_crop()
         if crop.isEmpty():
+            if was_tracking and not self._crop.isEmpty():
+                self._start_capture()
             return
         self._save_crop(crop)
         self._fragment = image.copy(crop)
         self._show_fragment(self._fragment)
         self._status.setText("Фрагмент выбран. Включите «Следить».")
-        self._hint.setText("Галочка «Следить» включает обновление раз в секунду.")
+        self._hint.setText("Галочка «Следить» включает непрерывный захват.")
+        if was_tracking:
+            self._start_capture()
+
+    def _stop_capture(self) -> None:
+        if self._worker is None:
+            return
+        worker = self._worker
+        self._worker = None
+        worker.requestInterruption()
+        worker.wait(2000)
+
+    def _start_capture(self) -> None:
+        self._stop_capture()
+        self._worker = _CaptureWorker(self._hwnd, self._crop, self)
+        self._worker.frame_ready.connect(self._on_frame)
+        self._worker.state_changed.connect(self._status.setText)
+        self._worker.failed.connect(self._on_capture_failed)
+        self._worker.start()
+
+    def _on_frame(self, image: QImage) -> None:
+        self._show_fragment(image)
+
+    def _on_capture_failed(self, message: str) -> None:
+        self._stop_capture()
+        self._status.setText(message)
+        self._track.blockSignals(True)
+        self._track.setChecked(False)
+        self._track.blockSignals(False)
+        self._settings.setValue("widgets/webclip/tracking", False)
 
     def _toggle_tracking(self, checked: bool) -> None:
         self._settings.setValue("widgets/webclip/tracking", checked)
         if not checked:
-            self._timer.stop()
+            self._stop_capture()
             return
         if not self._hwnd or self._crop.isEmpty():
             self._track.blockSignals(True)
@@ -518,15 +596,17 @@ class WebClipWidget(GlassCard):
             self._track.blockSignals(False)
             self._status.setText("Сначала выберите окно и фрагмент")
             return
-        self._timer.start()
-        self._tick()
+        self._start_capture()
 
     def _tick(self) -> None:
+        """Ручной одиночный кадр, когда непрерывное слежение выключено."""
+        if self._worker is not None:
+            self._start_capture()
+            return
         if not WINDOW_CAPTURE_AVAILABLE or not self._hwnd:
             return
         if not win32gui.IsWindow(self._hwnd):
             self._status.setText("Окно закрыто. Выберите другое.")
-            self._timer.stop()
             return
         image = capture_window(self._hwnd)
         if image is not None:
@@ -536,9 +616,8 @@ class WebClipWidget(GlassCard):
             if crop.isEmpty():
                 self._status.setText("Фрагмент вне окна. Выберите его заново.")
                 return
-            self._fragment = image.copy(crop)
-            self._show_fragment(self._fragment)
-            self._status.setText(f"Слежение · {datetime.now():%H:%M:%S}")
+            self._show_fragment(image.copy(crop))
+            self._status.setText("Кадр обновлён")
             return
 
         if self._fragment is not None:
@@ -549,6 +628,9 @@ class WebClipWidget(GlassCard):
                 self._status.setText("Нет нового кадра · последний")
         else:
             self._status.setText("Нет кадра. Разверните окно и нажмите ↻.")
+
+    def stop(self) -> None:
+        self._stop_capture()
 
     def _show_fragment(self, image: QImage) -> None:
         self._fragment = image

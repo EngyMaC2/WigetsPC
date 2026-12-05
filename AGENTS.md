@@ -113,19 +113,22 @@ README style table.
   highlight, selected day and a `Часы` button to return. Rebuild the grid with
   `setParent(None)` before `deleteLater()`, otherwise old day buttons remain
   visible until the next event-loop pass.
-- All timers use `QTimer` (1 s clock/system, 2 s temperature worker). No busy
-  loops or sleeps in the GUI thread.
+- All periodic UI updates use `QTimer` (1 s clock/system, 2 s temperature
+  worker). The only capture loop is `webclip`'s `_CaptureWorker` QThread; it
+  sleeps 30 ms between frames and never blocks the GUI thread.
 - Live-data widgets keep a `QSettings` cache and show the last successful data
   when a source fails. Sources: `cbr-xml-daily.ru` JSON + official CBR XML
   (`cp1251`) for currency, `cbr.ru/hd_base/KeyRate/` for the key rate, CBR XLSX
-  for loan rates, Yandex Realty JSON-LD/offers for real estate, and
-  `opendata.trudvsem.ru` for the profession ranking. Do not replace them with
-  demo arrays; the user explicitly rejected static data.
+  for loan rates, Yandex Realty JSON-LD/offers with Etagi/Росриэлт fallback for
+  real estate, and `opendata.trudvsem.ru` for the profession ranking. Do not
+  replace them with demo arrays; the user explicitly rejected static data.
 - `webclip` is Windows-only: it lists top-level windows, captures the selected
   one with `PrintWindow(PW_RENDERFULLCONTENT)` via `pywin32`, and stores a crop
-  in `QSettings`. Keep the last successful frame because Windows often returns
-  black for a minimized window; the UI labels that state. Selection is done on
-  a captured image, not with a screen overlay.
+  in `QSettings`. Tracking runs in `_CaptureWorker` (QThread) continuously at
+  ~30 fps; never put the capture loop on the GUI thread. Keep the last
+  successful frame because Windows often returns black for a minimized window;
+  the UI labels that state. Selection is done on a captured image, not with a
+  screen overlay.
 - Notes auto-installs `SpeechRecognition` + `PyAudio` in `_SpeechWorker` on the
   first microphone click; keep this off the GUI thread.
 - Geometry, pin and open-widget list persist via `QSettings`; `ControlCenter`

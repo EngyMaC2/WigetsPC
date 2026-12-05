@@ -1,11 +1,12 @@
-"""Dynamic Island для Windows: глаза, музыка, файлы и локальный ассистент."""
+"""Dynamic Island для Windows: глаза, живой CPU/RAM, файлы и ассистент."""
 
 import os
 import subprocess
 
+import psutil
 from liquid_api import GlassCard
 from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QFont, QLinearGradient, QPainter, QPen
+from PyQt6.QtGui import QColor, QCursor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -118,32 +119,6 @@ class EyesWidget(QWidget):
                 )
 
 
-class AlbumArt(QWidget):
-    """Обложка демо-трека без внешних картинок."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(46, 46)
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = self.rect().adjusted(1, 1, -1, -1)
-        gradient = QLinearGradient(
-            QPointF(rect.topLeft()), QPointF(rect.bottomRight())
-        )
-        gradient.setColorAt(0.0, QColor(125, 211, 252, 240))
-        gradient.setColorAt(1.0, QColor(192, 132, 252, 230))
-        painter.setPen(QPen(QColor(255, 255, 255, 80), 1))
-        painter.setBrush(gradient)
-        painter.drawRoundedRect(rect, 11, 11)
-        painter.setPen(QColor(255, 255, 255, 235))
-        font = QFont("Segoe UI", 18)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "♫")
-
-
 class FileDropList(QListWidget):
     """Список файлов, который принимает перетаскивание из Проводника."""
 
@@ -186,7 +161,7 @@ class FileDropList(QListWidget):
 
 
 class DynamicIslandCard(GlassCard):
-    """Сворачиваемая «пилюля» с музыкой, файлами и командами."""
+    """Сворачиваемая «пилюля» с живым статусом, файлами и командами."""
 
     def __init__(self, parent=None):
         super().__init__("Dynamic Island", parent)
@@ -194,8 +169,6 @@ class DynamicIslandCard(GlassCard):
         self.body.setContentsMargins(12, 7, 12, 8)
         self.body.setSpacing(6)
         self._expanded = False
-        self._playing = True
-        self._progress = 37
         self._clipboard_files: list[str] = []
         self._mood_timer = QTimer(self)
         self._mood_timer.setSingleShot(True)
@@ -236,34 +209,27 @@ class DynamicIslandCard(GlassCard):
         details.setContentsMargins(0, 0, 0, 0)
         details.setSpacing(5)
 
-        music = QHBoxLayout()
-        music.setSpacing(8)
-        music.addWidget(AlbumArt())
-        track_box = QVBoxLayout()
-        track_box.setSpacing(1)
-        track = QLabel("Liquid Dreams")
-        track.setObjectName("dataValue")
-        artist = QLabel("Glass Sessions · демо-трек")
-        artist.setObjectName("dataCaption")
-        track_box.addWidget(track)
-        track_box.addWidget(artist)
-        music.addLayout(track_box, 1)
-        self._play_button = QPushButton("Ⅱ")
-        self._play_button.setObjectName("calendarNav")
-        self._play_button.setFixedSize(28, 28)
-        self._play_button.setToolTip("Пауза")
-        self._play_button.clicked.connect(self._toggle_play)
-        music.addWidget(self._play_button)
-        details.addLayout(music)
+        live = QHBoxLayout()
+        live.setSpacing(8)
+        live_box = QVBoxLayout()
+        live_box.setSpacing(1)
+        self._live_title = QLabel("Процессор")
+        self._live_title.setObjectName("dataValue")
+        self._live_detail = QLabel("Загрузка…")
+        self._live_detail.setObjectName("dataCaption")
+        live_box.addWidget(self._live_title)
+        live_box.addWidget(self._live_detail)
+        live.addLayout(live_box, 1)
+        details.addLayout(live)
 
         self._progress_bar = QProgressBar()
         self._progress_bar.setRange(0, 100)
-        self._progress_bar.setValue(self._progress)
+        self._progress_bar.setValue(0)
         self._progress_bar.setTextVisible(False)
         self._progress_bar.setFixedHeight(4)
         self._progress_bar.setStyleSheet(
             "QProgressBar { background: rgba(255,255,255,0.10); border: none; "
-            "border-radius: 2px; } QProgressBar::chunk { background: #7DD3FC; "
+            "border-radius: 2px; } QProgressBar::chunk { background: #34D399; "
             "border-radius: 2px; }"
         )
         details.addWidget(self._progress_bar)
@@ -309,11 +275,12 @@ class DynamicIslandCard(GlassCard):
         details.addWidget(self._assistant_status)
         self.body.addWidget(self._details)
 
-        self._music_timer = QTimer(self)
-        self._music_timer.setInterval(1000)
-        self._music_timer.timeout.connect(self._tick_music)
-        self._music_timer.start()
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(1000)
+        self._live_timer.timeout.connect(self._tick_live)
+        self._live_timer.start()
         QTimer.singleShot(0, self._apply_expanded)
+        QTimer.singleShot(0, self._tick_live)
 
     def notify(self, text: str) -> None:
         """Показать уведомление и развернуть остров."""
@@ -338,7 +305,7 @@ class DynamicIslandCard(GlassCard):
             "Свернуть" if self._expanded else "Развернуть"
         )
         self._subtitle.setText(
-            "музыка · файлы · ассистент"
+            "система · файлы · ассистент"
             if self._expanded
             else "готов · файлы можно бросить сюда"
         )
@@ -348,15 +315,38 @@ class DynamicIslandCard(GlassCard):
             target = 230 if self._expanded else 64
             window.resize(window.width(), target + 36)
 
-    def _toggle_play(self) -> None:
-        self._playing = not self._playing
-        self._play_button.setText("Ⅱ" if self._playing else "▶")
-        self._play_button.setToolTip("Пауза" if self._playing else "Играть")
-
-    def _tick_music(self) -> None:
-        if self._playing:
-            self._progress = (self._progress + 1) % 101
-            self._progress_bar.setValue(self._progress)
+    def _tick_live(self) -> None:
+        """Живые CPU/RAM вместо демонстрационного трека и фальшивого прогресса."""
+        try:
+            cpu = psutil.cpu_percent(interval=None)
+            memory = psutil.virtual_memory().percent
+        except Exception:  # noqa: BLE001 — psutil может быть недоступен
+            self._live_title.setText("Система")
+            self._live_detail.setText("Нет данных psutil")
+            return
+        self._live_title.setText(f"CPU {cpu:.0f}%")
+        detail = f"RAM {memory:.0f}%"
+        battery = getattr(psutil, "sensors_battery", None)
+        if battery is not None:
+            try:
+                power = battery()
+                if power is not None:
+                    detail += f" · батарея {power.percent:.0f}%"
+            except Exception:  # noqa: BLE001 — датчик есть не на всех ПК
+                power = None
+        self._live_detail.setText(detail)
+        self._progress_bar.setValue(round(cpu))
+        if cpu < 50:
+            color = "#34D399"
+        elif cpu < 80:
+            color = "#FBBF24"
+        else:
+            color = "#F87171"
+        self._progress_bar.setStyleSheet(
+            "QProgressBar { background: rgba(255,255,255,0.10); border: none; "
+            "border-radius: 2px; } QProgressBar::chunk { background: "
+            f"{color}; border-radius: 2px; }}"
+        )
 
     def _add_files(self, paths: list[str]) -> None:
         for path in paths:

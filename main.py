@@ -663,11 +663,21 @@ class TextFetcher(QObject):
         super().__init__(parent)
         self._manager = QNetworkAccessManager(self)
 
-    def get(self, url: str, timeout_ms: int = 12000, encoding: str = "utf-8") -> None:
+    def get(
+        self,
+        url: str,
+        timeout_ms: int = 12000,
+        encoding: str = "utf-8",
+        user_agent: str | None = None,
+    ) -> None:
         request = QNetworkRequest(QUrl(url))
         request.setRawHeader(
             b"User-Agent",
-            b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) LiquidGlassWidgets/1.0",
+            (
+                user_agent
+                or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "LiquidGlassWidgets/1.0"
+            ).encode("utf-8"),
         )
         request.setAttribute(
             QNetworkRequest.Attribute.RedirectPolicyAttribute,
