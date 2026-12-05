@@ -1,33 +1,29 @@
 #!/usr/bin/env python3
-"""Liquid Glass Dashboard — единый дашборд для Windows на PyQt6.
+"""Liquid Glass Dashboard — набор независимых виджетов для Windows на PyQt6.
 
-Стиль "Liquid Glass": безрамочное окно с прозрачным фоном, системное размытие
-(Acrylic/Mica через ctypes/DWM) и карточки из матового тёмного стекла со
-скруглёнными углами, мягкими тенями и светлой рамкой-бликом. Карточки и
-кнопки плавно анимируют наведение, кнопка расчёта — нажатие.
+Стиль "Liquid Glass": каждое окно полностью прозрачное, безрамочное, с
+системным размытием рабочего стола (Acrylic/Mica через ctypes/DWM). Карточки
+из матового тёмного стекла имеют скруглённые углы, мягкую тень и светлую
+рамку-блик.
 
-Интерфейс адаптивный: широкая сетка 3×2 перестраивается в вертикальный стек,
-шрифты/отступы/кнопки масштабируются вместе с окном, а при нехватке места
-включается прозрачная прокрутка вместо обрезки карточек.
+Каждый виджет — отдельное окно: его можно двигать за шапку, закреплять поверх
+остальных окон, растягивать за любой край или угол и скрывать. Список виджетов
+читается из папки widgets/: новый .py-файл автоматически появляется в меню.
+Главное меню позволяет включать виджеты, выбирать тему, обновлять папку и
+уходить в системный трей.
 
 Дополнительно:
-    * меню настроек под шестерёнкой: автозапуск HKCU\\...\\Run и «поверх всех
-      окон» (WindowStaysOnTopHint);
+    * автозапуск HKCU\\...\\Run и переключатель «поверх всех окон»;
     * потеря фокуса и клик по прозрачной области не закрывают окно;
-    * окно растягивается за края и углы (прозрачные Qt-хэндлы);
     * сборка в один .exe через PyInstaller (см. build.bat), ресурсы ищутся
       с учётом sys._MEIPASS.
-
-Запуск:
-    python main.py
-    python main.py --install-autostart
-    python main.py --remove-autostart
 """
 
 from __future__ import annotations
 
 import contextlib
 import ctypes
+import importlib.util
 import math
 import os
 import re
@@ -36,7 +32,9 @@ import subprocess
 import sys
 import time
 import webbrowser
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 import psutil
 
@@ -67,6 +65,7 @@ from PyQt6.QtCore import (
     QRect,
     QRectF,
     QRegularExpression,
+    QSettings,
     QSize,
     Qt,
     QThread,
@@ -91,6 +90,7 @@ from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QCheckBox,
+    QComboBox,
     QFrame,
     QGraphicsDropShadowEffect,
     QGridLayout,
@@ -98,12 +98,19 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
+
+# Плагины в папке widgets/ импортируют общий API по имени liquid_api.
+# При запуске main.py как скрипта его модуль называется __main__, поэтому
+# публикуем текущий модуль под стабильным именем — без второго экземпляра классов.
+sys.modules.setdefault("liquid_api", sys.modules[__name__])
 
 # ---------------------------------------------------------------------------
 # Палитра и таблица стилей
@@ -114,6 +121,102 @@ COLOR_MUTED = "#98A0AA"
 COLOR_GREEN = QColor(52, 211, 153)
 COLOR_YELLOW = QColor(251, 191, 36)
 COLOR_RED = QColor(248, 113, 113)
+
+
+@dataclass(frozen=True)
+class Theme:
+    """Цвета одного оформления. Альфа карточки намеренно низкая: сквозь неё
+    должен просвечивать рабочий стол, а размытие добавляет акрил Windows."""
+
+    id: str
+    name: str
+    text: str
+    muted: str
+    title: str
+    secondary: str
+    accent: str
+    accent_border: str
+    input_bg: str
+    input_border: str
+    card: QColor
+    hover: QColor
+    border: QColor
+    hover_border: QColor
+    sheen_alpha: int
+
+
+THEMES: dict[str, Theme] = {
+    "graphite": Theme(
+        id="graphite",
+        name="Графит",
+        text="#F2F5F8",
+        muted="#A8B0BA",
+        title="#FFFFFF",
+        secondary="#D2D8E0",
+        accent="#8CC2FF",
+        accent_border="rgba(140, 194, 255, 0.75)",
+        input_bg="rgba(255, 255, 255, 0.07)",
+        input_border="rgba(255, 255, 255, 0.13)",
+        card=QColor(18, 18, 22, 172),
+        hover=QColor(42, 42, 50, 204),
+        border=QColor(255, 255, 255, 36),
+        hover_border=QColor(255, 255, 255, 58),
+        sheen_alpha=22,
+    ),
+    "ocean": Theme(
+        id="ocean",
+        name="Океан",
+        text="#EAF7FF",
+        muted="#9FC3D5",
+        title="#FFFFFF",
+        secondary="#C8E4F2",
+        accent="#67D4FF",
+        accent_border="rgba(103, 212, 255, 0.78)",
+        input_bg="rgba(120, 210, 255, 0.09)",
+        input_border="rgba(160, 225, 255, 0.20)",
+        card=QColor(8, 30, 45, 172),
+        hover=QColor(22, 58, 78, 204),
+        border=QColor(160, 220, 255, 44),
+        hover_border=QColor(180, 235, 255, 68),
+        sheen_alpha=24,
+    ),
+    "aurora": Theme(
+        id="aurora",
+        name="Аврора",
+        text="#F6ECFF",
+        muted="#C0A8D8",
+        title="#FFFFFF",
+        secondary="#DCC8F0",
+        accent="#D19CFF",
+        accent_border="rgba(209, 156, 255, 0.78)",
+        input_bg="rgba(200, 150, 255, 0.09)",
+        input_border="rgba(220, 180, 255, 0.20)",
+        card=QColor(30, 15, 45, 172),
+        hover=QColor(62, 32, 86, 204),
+        border=QColor(220, 170, 255, 44),
+        hover_border=QColor(235, 195, 255, 68),
+        sheen_alpha=24,
+    ),
+    "mint": Theme(
+        id="mint",
+        name="Мята",
+        text="#ECFFF5",
+        muted="#A4D6BE",
+        title="#FFFFFF",
+        secondary="#C9F0DD",
+        accent="#6FE3B0",
+        accent_border="rgba(111, 227, 176, 0.78)",
+        input_bg="rgba(120, 255, 190, 0.08)",
+        input_border="rgba(150, 255, 205, 0.20)",
+        card=QColor(10, 35, 28, 172),
+        hover=QColor(25, 65, 50, 204),
+        border=QColor(160, 255, 210, 44),
+        hover_border=QColor(185, 255, 225, 68),
+        sheen_alpha=24,
+    ),
+}
+
+DEFAULT_THEME_ID = "graphite"
 
 # Имя приложения: значение в реестре автозапуска и AppUserModelID Windows.
 # Сборка: pyinstaller --noconsole --onefile --name="LiquidWidgets" main.py
@@ -210,6 +313,26 @@ QLineEdit:focus {
     background-color: rgba(255, 255, 255, 0.09);
 }
 
+QComboBox {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 10px;
+    color: #FFFFFF;
+    padding: 6px 10px;
+    font-size: 13px;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 20px;
+}
+QComboBox QAbstractItemView {
+    background-color: rgba(24, 24, 28, 0.96);
+    color: #E6E8EB;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    selection-background-color: rgba(120, 180, 255, 0.35);
+    padding: 4px;
+}
+
 QToolTip {
     background-color: rgba(24, 24, 28, 0.95);
     color: #E6E8EB;
@@ -288,6 +411,28 @@ def scaled_stylesheet(scale: float) -> str:
         return f"{max(1, round(value * scale))}px"
 
     return _PX_PATTERN.sub(_scale_px, APP_QSS)
+
+
+def theme_stylesheet(scale: float, theme: Theme) -> str:
+    """Масштабирует QSS и подменяет нейтральные цвета на цвета темы."""
+    qss = scaled_stylesheet(scale)
+    replacements = {
+        "#E6E8EB": theme.text,
+        "#F5F7FA": theme.title,
+        "#98A0AA": theme.muted,
+        "#C8CFD8": theme.secondary,
+        "#A6AEB8": theme.muted,
+        "#9AA3AE": theme.muted,
+        "#FFFFFF": theme.title,
+        "rgba(255, 255, 255, 0.06)": theme.input_bg,
+        "rgba(255, 255, 255, 0.09)": theme.input_bg,
+        "rgba(255, 255, 255, 0.10)": theme.input_border,
+        "rgba(130, 180, 255, 0.65)": theme.accent_border,
+        "rgba(120, 180, 255, 0.45)": theme.accent_border,
+    }
+    for source, target in replacements.items():
+        qss = qss.replace(source, target)
+    return qss
 
 
 # ---------------------------------------------------------------------------
@@ -478,9 +623,9 @@ def _apply_acrylic(window: QWidget, hwnd: int) -> bool:
     user32.SetWindowCompositionAttribute.restype = ctypes.c_int
 
     # GradientColor задаётся в формате ABGR (0xAABBGGRR):
-    # alpha 0x40 (~25%) и тёмный тон 0x141414 дают лёгкое матовое затемнение,
-    # но не превращают всё окно в чёрный прямоугольник.
-    policy = _AccentPolicy(4, 2, 0x40141414, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
+    # alpha 0x30 (~19%) и тёмный тон 0x141418 дают лёгкое матовое затемнение,
+    # но не превращают окно в чёрный прямоугольник: рабочий стол просвечивает.
+    policy = _AccentPolicy(4, 2, 0x30141418, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
     data = _WindowCompositionAttributeData(
         19,  # WCA_ACCENT_POLICY
         ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p),
@@ -694,19 +839,20 @@ class GlassCard(QFrame):
     """Карточка из матового стекла с плавным hover-эффектом.
 
     Фон и рамка рисуются вручную: QSS не умеет анимировать rgba. Свойство
-    hoverProgress (0..1) за 200 мс одновременно меняет цвет карточки с
-    rgba(30,30,30,0.7) на rgba(50,50,50,0.8) и размытие тени с 30 до 44 px.
+    hoverProgress (0..1) за 200 мс одновременно меняет прозрачность карточки
+    и размытие тени. Альфа подобрана так, чтобы стекло оставалось тёмным даже
+    на светлых обоях, но рабочий стол и акрил были заметны.
     """
-
-    BASE_COLOR = QColor(30, 30, 30, 178)  # rgba(30, 30, 30, 0.7)
-    HOVER_COLOR = QColor(50, 50, 50, 204)  # rgba(50, 50, 50, 0.8)
-    BASE_BORDER = QColor(255, 255, 255, 26)  # rgba(255, 255, 255, 0.1)
-    HOVER_BORDER = QColor(255, 255, 255, 41)  # rgba(255, 255, 255, 0.16)
 
     def __init__(self, title: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("card")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._theme = THEMES[DEFAULT_THEME_ID]
+        self._base_color = QColor(self._theme.card)
+        self._hover_color = QColor(self._theme.hover)
+        self._base_border = QColor(self._theme.border)
+        self._hover_border = QColor(self._theme.hover_border)
         self._radius = 20
         self._shadow_base = 30.0
         self._hover = 0.0
@@ -717,7 +863,7 @@ class GlassCard(QFrame):
         self._shadow = QGraphicsDropShadowEffect(self)
         self._shadow.setBlurRadius(self._shadow_base)
         self._shadow.setOffset(0, 0)
-        self._shadow.setColor(QColor(0, 0, 0, 180))
+        self._shadow.setColor(QColor(0, 0, 0, 170))
         self.setGraphicsEffect(self._shadow)
 
         self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
@@ -725,12 +871,21 @@ class GlassCard(QFrame):
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(22, 18, 22, 20)
-        self.body.setSpacing(12)
+        self.body.setContentsMargins(20, 12, 20, 18)
+        self.body.setSpacing(10)
 
-        self.title_label = QLabel(title.upper())
-        self.title_label.setObjectName("cardTitle")
-        self.body.addWidget(self.title_label)
+        self.header = CardHeader(title, self)
+        self.title_label = self.header.title_label
+        self.body.addWidget(self.header)
+
+    def set_theme(self, theme: Theme) -> None:
+        """Применяет цвета темы к стеклу; QSS темы ставит окно-контейнер."""
+        self._theme = theme
+        self._base_color = QColor(theme.card)
+        self._hover_color = QColor(theme.hover)
+        self._base_border = QColor(theme.border)
+        self._hover_border = QColor(theme.hover_border)
+        self.update()
 
     def add_caption(self, text: str) -> QLabel:
         label = QLabel(text)
@@ -798,12 +953,13 @@ class GlassCard(QFrame):
         self._shadow_base = max(18.0, 30.0 * scale)
         self._shadow.setBlurRadius(self._shadow_base + 14.0 * self._hover)
         self.body.setContentsMargins(
-            max(8, round(22 * scale)),
-            max(8, round(18 * scale)),
-            max(8, round(22 * scale)),
             max(8, round(20 * scale)),
+            max(6, round(12 * scale)),
+            max(8, round(20 * scale)),
+            max(8, round(18 * scale)),
         )
-        self.body.setSpacing(max(4, round(12 * scale)))
+        self.body.setSpacing(max(4, round(10 * scale)))
+        self.header.apply_scale(scale)
 
     def paintEvent(self, event) -> None:
         # QGraphicsBlurEffect размывает только содержимое самого виджета, а не
@@ -816,15 +972,23 @@ class GlassCard(QFrame):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
-        background = _mix_color(self.BASE_COLOR, self.HOVER_COLOR, self._hover)
-        border = _mix_color(self.BASE_BORDER, self.HOVER_BORDER, self._hover)
+        background = _mix_color(self._base_color, self._hover_color, self._hover)
+        border = _mix_color(self._base_border, self._hover_border, self._hover)
         painter.fillPath(path, background)
         painter.setPen(QPen(border, 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
         sheen = QLinearGradient(0, 0, 0, self.height())
-        sheen.setColorAt(0.0, QColor(255, 255, 255, round(16 + 10 * self._hover)))
+        sheen.setColorAt(
+            0.0,
+            QColor(
+                255,
+                255,
+                255,
+                round(self._theme.sheen_alpha + 10 * self._hover),
+            ),
+        )
         sheen.setColorAt(0.5, QColor(255, 255, 255, 0))
         painter.fillPath(path, sheen)
 
@@ -1077,23 +1241,27 @@ class HeaderButton(QAbstractButton):
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         radius = min(8.0, rect.height() * 0.34)
         is_close = self._kind == "close"
+        is_pin = self._kind == "pin"
+        pinned = is_pin and self.isChecked()
 
-        if self._hover:
+        if self._hover or pinned:
             # Крестик при наведении становится красным, остальные — светлее.
-            fill = (
-                QColor(229, 72, 77, 235)
-                if is_close
-                else QColor(255, 255, 255, 30)
-            )
+            if is_close and self._hover:
+                fill = QColor(229, 72, 77, 235)
+            elif pinned:
+                fill = QColor(140, 194, 255, 58)
+            else:
+                fill = QColor(255, 255, 255, 30)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fill)
             painter.drawRoundedRect(rect, radius, radius)
 
-        color = (
-            QColor(255, 255, 255, 245)
-            if self._hover and is_close
-            else QColor(200, 207, 216)
-        )
+        if pinned:
+            color = QColor(140, 194, 255, 245)
+        elif self._hover and is_close:
+            color = QColor(255, 255, 255, 245)
+        else:
+            color = QColor(200, 207, 216)
         width = max(1.2, rect.width() * 0.055)
         painter.setPen(
             QPen(
@@ -1118,6 +1286,18 @@ class HeaderButton(QAbstractButton):
             painter.drawLine(
                 QPointF(cx - delta, cy + delta), QPointF(cx + delta, cy - delta)
             )
+        elif self._kind == "pin":
+            # Канцелярская кнопка: шляпка, поперечина и игла.
+            painter.drawEllipse(
+                QPointF(cx, cy - size * 0.16), size * 0.13, size * 0.10
+            )
+            painter.drawLine(
+                QPointF(cx - size * 0.18, cy - size * 0.24),
+                QPointF(cx + size * 0.18, cy - size * 0.24),
+            )
+            painter.drawLine(
+                QPointF(cx, cy - size * 0.06), QPointF(cx, cy + size * 0.26)
+            )
         elif self._kind == "gear":
             # Шестерёнка: 8 зубцов, внешнее кольцо и отверстие в центре.
             inner = size * 0.24
@@ -1130,6 +1310,80 @@ class HeaderButton(QAbstractButton):
                 )
             painter.drawEllipse(center, size * 0.19, size * 0.19)
             painter.drawEllipse(center, size * 0.07, size * 0.07)
+
+
+class CardHeader(QWidget):
+    """Шапка карточки: заголовок, кнопки «закрепить»/«скрыть» и перетаскивание."""
+
+    def __init__(self, title: str, card: QWidget):
+        super().__init__(card)
+        self._card = card
+        self._drag_offset: QPoint | None = None
+        self.setFixedHeight(30)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self._layout = layout
+
+        self.title_label = QLabel(title.upper())
+        self.title_label.setObjectName("cardTitle")
+        layout.addWidget(self.title_label)
+        layout.addStretch(1)
+
+        self.pin_button = HeaderButton("pin", "Закрепить поверх окон")
+        self.pin_button.setCheckable(True)
+        self.pin_button.toggled.connect(self._toggle_pin)
+        layout.addWidget(self.pin_button)
+
+        self.close_button = HeaderButton("close", "Скрыть виджет")
+        self.close_button.clicked.connect(self._hide)
+        layout.addWidget(self.close_button)
+
+    def apply_scale(self, scale: float) -> None:
+        self.setFixedHeight(max(22, round(30 * scale)))
+        self._layout.setSpacing(max(2, round(6 * scale)))
+        self.pin_button.apply_scale(scale)
+        self.close_button.apply_scale(scale)
+
+    def set_pinned(self, pinned: bool) -> None:
+        self.pin_button.blockSignals(True)
+        self.pin_button.setChecked(bool(pinned))
+        self.pin_button.blockSignals(False)
+
+    def _toggle_pin(self, checked: bool) -> None:
+        window = self.window()
+        setter = getattr(window, "set_pinned", None)
+        if setter is None:
+            self.set_pinned(False)
+            return
+        setter(bool(checked))
+
+    def _hide(self) -> None:
+        self.window().close()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        window = self.window()
+        handle = window.windowHandle()
+        if handle is not None and handle.startSystemMove():
+            event.accept()
+            return
+        self._drag_offset = (
+            event.globalPosition().toPoint() - window.frameGeometry().topLeft()
+        )
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.window().move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
 
 class AnimatedButton(QPushButton):
@@ -1482,6 +1736,11 @@ class ClockWidget(GlassCard):
             f"letter-spacing: {max(1, px // 45)}px;"
         )
 
+    def update_clock_font(self) -> None:
+        """Подбирает размер времени под текущий размер отдельного окна часов."""
+        px = int(min(self.width() * 0.24, self.height() * 0.46))
+        self.set_time_font(max(24, min(180, px)))
+
     def _update_time(self) -> None:
         now = datetime.now()
         self._time.setText(now.strftime("%H:%M"))
@@ -1581,6 +1840,7 @@ class SystemWidget(GlassCard):
         super().__init__("Система", parent)
 
         self._metric_rows: list[QHBoxLayout] = []
+        self.body.addStretch(1)
         self._cpu_bar, self._cpu_value = self._add_metric("Процессор")
         self._ram_bar, self._ram_value = self._add_metric("Память")
         self._ram_detail = self.add_caption("")
@@ -1950,7 +2210,7 @@ class TitleBar(QWidget):
 class ResizeHandle(QWidget):
     """Прозрачная полоса у края окна для ручного изменения размера.
 
-    Не использует WinAPI: двигает QMainWindow через setGeometry, поэтому
+    Не использует WinAPI: двигает окно через setGeometry, поэтому
     одинаково работает на Windows и в тестах под offscreen-платформой.
     """
 
@@ -2006,6 +2266,219 @@ class ResizeHandle(QWidget):
             bottom = max(bottom + delta.y(), top + min_height - 1)
 
         return QRect(QPoint(left, top), QPoint(right, bottom))
+
+
+@dataclass(frozen=True)
+class WidgetPlugin:
+    """Описание плагина из папки widgets/."""
+
+    id: str
+    name: str
+    default_size: tuple[int, int]
+    min_size: tuple[int, int]
+    factory: object
+    source: str = ""
+
+
+class WidgetWindow(QWidget):
+    """Самостоятельное окно одного виджета.
+
+    Окно полностью прозрачное; стекло рисует GlassCard, а тень карточки
+    помещается в прозрачный отступ SHADOW_MARGIN. Поэтому виджеты не связаны
+    общим окном: каждый можно двигать, закреплять и тянуть за любой край.
+    """
+
+    SHADOW_MARGIN = 18
+
+    def __init__(self, plugin: WidgetPlugin, manager, geometry: QRect | None = None):
+        super().__init__()
+        self.plugin = plugin
+        self._manager = manager
+        self._theme = manager.theme
+        self._scale = 0.0
+        self._pinned = False
+        self._mask_size = None
+        self._blur_hwnd = 0
+        self._blur_applied = False
+
+        self.setWindowTitle(plugin.name)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet("QWidget { background: transparent; }")
+
+        margin = self.SHADOW_MARGIN
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(margin, margin, margin, margin)
+        self._root.setSpacing(0)
+
+        self.card = plugin.factory()
+        self.card.set_theme(self._theme)
+        self._root.addWidget(self.card)
+
+        min_width, min_height = plugin.min_size
+        self.setMinimumSize(min_width + margin * 2, min_height + margin * 2)
+
+        self._resize_handles = [
+            ResizeHandle(self, Qt.Edge.LeftEdge, Qt.CursorShape.SizeHorCursor),
+            ResizeHandle(self, Qt.Edge.RightEdge, Qt.CursorShape.SizeHorCursor),
+            ResizeHandle(self, Qt.Edge.TopEdge, Qt.CursorShape.SizeVerCursor),
+            ResizeHandle(self, Qt.Edge.BottomEdge, Qt.CursorShape.SizeVerCursor),
+            ResizeHandle(
+                self,
+                Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+                Qt.CursorShape.SizeFDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+                Qt.CursorShape.SizeBDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+                Qt.CursorShape.SizeBDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+                Qt.CursorShape.SizeFDiagCursor,
+            ),
+        ]
+        for handle in self._resize_handles:
+            handle.raise_()
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(250)
+        self._save_timer.timeout.connect(self._save_geometry)
+
+        if geometry is not None and geometry.isValid():
+            self.setGeometry(geometry)
+        else:
+            self.resize(
+                plugin.default_size[0] + margin * 2,
+                plugin.default_size[1] + margin * 2,
+            )
+        self.set_pinned(manager.is_pinned(plugin.id), save=False)
+
+    def set_theme(self, theme: Theme) -> None:
+        self._theme = theme
+        self.card.set_theme(theme)
+        self.card.setStyleSheet(theme_stylesheet(max(0.6, self._scale), theme))
+        self.update()
+
+    def set_pinned(self, pinned: bool, save: bool = True) -> None:
+        pinned = bool(pinned)
+        if self._pinned == pinned:
+            self.card.header.set_pinned(pinned)
+            return
+        self._pinned = pinned
+        geometry = self.geometry()
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, pinned)
+        self._blur_applied = False
+        self._blur_hwnd = 0
+        self._mask_size = None
+        if was_visible:
+            self.show()
+            self.setGeometry(geometry)
+        self.card.header.set_pinned(pinned)
+        if pinned and was_visible:
+            self.raise_()
+        if save:
+            self._manager.save_pinned(self.plugin.id, pinned)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        hwnd = int(self.winId())
+        if not self._blur_applied or hwnd != self._blur_hwnd:
+            self._blur_applied = True
+            self._blur_hwnd = hwnd
+            enable_native_blur(self)
+        self._apply_scale()
+        self.card.header.set_pinned(self._pinned)
+        if self._pinned:
+            self.raise_()
+
+    def _apply_scale(self) -> None:
+        available_w = max(1, self.width() - self.SHADOW_MARGIN * 2)
+        available_h = max(1, self.height() - self.SHADOW_MARGIN * 2)
+        design_w, design_h = self.plugin.default_size
+        scale = min(available_w / design_w, available_h / design_h)
+        scale = max(0.6, min(2.0, scale))
+        if abs(scale - self._scale) < 0.01:
+            return
+        self._scale = scale
+        self.card.apply_scale(scale)
+        self.card.setStyleSheet(theme_stylesheet(scale, self._theme))
+        update_clock = getattr(self.card, "update_clock_font", None)
+        if update_clock is not None:
+            update_clock()
+
+    def _position_resize_handles(self) -> None:
+        if not hasattr(self, "_resize_handles"):
+            return
+        width, height = self.width(), self.height()
+        edge, corner = 6, 10
+        geometries = (
+            (0, corner, edge, max(0, height - 2 * corner)),
+            (width - edge, corner, edge, max(0, height - 2 * corner)),
+            (corner, 0, max(0, width - 2 * corner), edge),
+            (corner, height - edge, max(0, width - 2 * corner), edge),
+            (0, 0, corner, corner),
+            (width - corner, 0, corner, corner),
+            (0, height - corner, corner, corner),
+            (width - corner, height - corner, corner, corner),
+        )
+        for handle, geometry in zip(self._resize_handles, geometries):
+            handle.setGeometry(*geometry)
+            handle.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_resize_handles()
+        radius = self.property("_roundMaskRadius")
+        if radius and self._mask_size != self.size():
+            self._mask_size = self.size()
+            _apply_round_mask(self, int(radius))
+        self._apply_scale()
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start()
+
+    def _save_geometry(self) -> None:
+        self._manager.save_geometry(self.plugin.id, self.geometry())
+
+    def closeEvent(self, event) -> None:
+        self._save_geometry()
+        stop = getattr(self.card, "stop", None)
+        if stop is not None:
+            stop()
+        if getattr(self._manager, "quitting", False):
+            super().closeEvent(event)
+            return
+        self.hide()
+        self._manager.on_widget_hidden(self.plugin.id)
+        event.ignore()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        # Фон окна не заливается: прозрачность нужна для акрила и рабочего стола.
+        return
+
+    def mousePressEvent(self, event) -> None:
+        event.accept()
 
 
 class MainDashboard(QMainWindow):
@@ -2399,6 +2872,644 @@ class MainDashboard(QMainWindow):
         event.accept()
 
 
+def widgets_directory() -> Path:
+    """Папка с плагинами.
+
+    В собранном .exe сначала ищем папку widgets рядом с исполняемым файлом:
+    так пользователь может добавлять свои виджеты, не пересобирая архив.
+    Если её нет — берём встроенную копию из sys._MEIPASS.
+    """
+    if getattr(sys, "frozen", False):
+        external = Path(sys.executable).resolve().parent / "widgets"
+        if external.is_dir():
+            return external
+    return Path(resource_path("widgets"))
+
+
+class PluginManager:
+    """Читает папку widgets/: каждый .py — отдельный независимый виджет."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.plugins: dict[str, WidgetPlugin] = {}
+        self.errors: list[tuple[str, str]] = []
+
+    def discover(self) -> dict[str, WidgetPlugin]:
+        self.plugins = {}
+        self.errors = []
+        if not self.folder.is_dir():
+            self.errors.append((str(self.folder), "Папка widgets/ не найдена"))
+            return self.plugins
+
+        for path in sorted(self.folder.glob("*.py")):
+            if path.name.startswith("_"):
+                continue
+            module_name = f"liquid_plugin_{path.stem}_{abs(hash(path))}"
+            try:
+                spec = importlib.util.spec_from_file_location(module_name, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError("не удалось создать загрузчик")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
+
+                plugin_id = str(module.WIDGET_ID)
+                name = str(module.WIDGET_NAME)
+                default_size = tuple(int(v) for v in module.DEFAULT_SIZE)
+                min_size = tuple(
+                    int(v) for v in getattr(module, "MIN_SIZE", default_size)
+                )
+                if len(default_size) != 2 or len(min_size) != 2:
+                    raise ValueError("DEFAULT_SIZE и MIN_SIZE должны содержать 2 числа")
+                if min(default_size + min_size) <= 0:
+                    raise ValueError("размеры виджета должны быть положительными")
+                factory = module.create_widget
+                if not callable(factory):
+                    raise TypeError("create_widget не является функцией")
+                if plugin_id in self.plugins:
+                    raise ValueError(f"повторный WIDGET_ID: {plugin_id}")
+                self.plugins[plugin_id] = WidgetPlugin(
+                    id=plugin_id,
+                    name=name,
+                    default_size=default_size,
+                    min_size=min_size,
+                    factory=factory,
+                    source=str(path),
+                )
+            except Exception as exc:  # noqa: BLE001 — плагин не должен ронять приложение
+                self.errors.append((path.name, str(exc)))
+        return self.plugins
+
+
+class WidgetManager:
+    """Владелец открытых окон, темы, настроек и значка в трее."""
+
+    def __init__(self, app: QApplication, plugins: dict[str, WidgetPlugin]):
+        self.app = app
+        self.plugins = plugins
+        self.settings = QSettings("LiquidGlass", "Dashboard")
+        self.windows: dict[str, WidgetWindow] = {}
+        self.control: ControlCenter | None = None
+        self.tray: QSystemTrayIcon | None = None
+        self.tray_available = False
+        self.quitting = False
+        self.plugin_errors: list[tuple[str, str]] = []
+
+        theme_id = str(self.settings.value("theme", DEFAULT_THEME_ID))
+        self.theme_id = theme_id if theme_id in THEMES else DEFAULT_THEME_ID
+
+    @property
+    def theme(self) -> Theme:
+        return THEMES[self.theme_id]
+
+    def is_pinned(self, widget_id: str) -> bool:
+        return bool(self.settings.value(f"pinned/{widget_id}", True, type=bool))
+
+    def save_pinned(self, widget_id: str, pinned: bool) -> None:
+        self.settings.setValue(f"pinned/{widget_id}", bool(pinned))
+
+    def _load_geometry(self, widget_id: str) -> QRect | None:
+        prefix = f"geometry/{widget_id}/"
+        values = [
+            self.settings.value(prefix + key, None)
+            for key in ("x", "y", "w", "h")
+        ]
+        if any(value is None for value in values):
+            return None
+        with contextlib.suppress(TypeError, ValueError):
+            rect = QRect(*(int(value) for value in values))
+            if rect.width() > 0 and rect.height() > 0:
+                return rect
+        return None
+
+    def save_geometry(self, widget_id: str, rect: QRect) -> None:
+        prefix = f"geometry/{widget_id}/"
+        for key, value in (
+            ("x", rect.x()),
+            ("y", rect.y()),
+            ("w", rect.width()),
+            ("h", rect.height()),
+        ):
+            self.settings.setValue(prefix + key, int(value))
+
+    def _load_control_geometry(self) -> QRect | None:
+        values = [
+            self.settings.value("control/" + key, None)
+            for key in ("x", "y", "w", "h")
+        ]
+        if any(value is None for value in values):
+            return None
+        with contextlib.suppress(TypeError, ValueError):
+            return QRect(*(int(value) for value in values))
+        return None
+
+    def save_control_geometry(self, rect: QRect) -> None:
+        for key, value in (
+            ("x", rect.x()),
+            ("y", rect.y()),
+            ("w", rect.width()),
+            ("h", rect.height()),
+        ):
+            self.settings.setValue("control/" + key, int(value))
+
+    def is_control_pinned(self) -> bool:
+        return bool(self.settings.value("control/pinned", True, type=bool))
+
+    def save_control_pinned(self, pinned: bool) -> None:
+        self.settings.setValue("control/pinned", bool(pinned))
+
+    def _default_geometry(self, plugin: WidgetPlugin) -> QRect:
+        screen = QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        index = list(self.plugins).index(plugin.id)
+        width = plugin.default_size[0] + WidgetWindow.SHADOW_MARGIN * 2
+        height = plugin.default_size[1] + WidgetWindow.SHADOW_MARGIN * 2
+        column = index % 2
+        row = index // 2
+        x = area.left() + 40 + column * (width + 24)
+        y = area.top() + 40 + row * (height + 24)
+        x = max(area.left() + 8, min(x, area.right() - width - 8))
+        y = max(area.top() + 8, min(y, area.bottom() - height - 8))
+        return QRect(x, y, width, height)
+
+    def open_widget(self, widget_id: str, show: bool = True) -> None:
+        plugin = self.plugins.get(widget_id)
+        if plugin is None:
+            return
+        window = self.windows.get(widget_id)
+        if window is not None:
+            if show:
+                window.show()
+                window.raise_()
+            self.sync_control()
+            return
+
+        geometry = self._load_geometry(widget_id) or self._default_geometry(plugin)
+        try:
+            window = WidgetWindow(plugin, self, geometry)
+        except Exception as exc:  # noqa: BLE001 — ошибка плагина не должна ронять приложение
+            self.plugin_errors.append((plugin.id, str(exc)))
+            self.sync_control()
+            return
+        self.windows[widget_id] = window
+        if show:
+            window.show()
+        self.save_open_widgets()
+        self.sync_control()
+
+    def close_widget(self, widget_id: str) -> None:
+        window = self.windows.get(widget_id)
+        if window is not None:
+            window.close()
+
+    def on_widget_hidden(self, widget_id: str) -> None:
+        window = self.windows.pop(widget_id, None)
+        if window is not None:
+            window.deleteLater()
+        self.save_open_widgets()
+        self.sync_control()
+
+    def set_widget_visible(self, widget_id: str, visible: bool) -> None:
+        if visible:
+            self.open_widget(widget_id, show=True)
+        else:
+            self.close_widget(widget_id)
+
+    def show_all(self) -> None:
+        for widget_id in self.plugins:
+            self.open_widget(widget_id, show=True)
+
+    def hide_all(self) -> None:
+        for window in self.windows.values():
+            window.hide()
+
+    def save_open_widgets(self) -> None:
+        self.settings.setValue("open_widgets", list(self.windows))
+
+    def restore_open_widgets(self) -> None:
+        saved = self.settings.value("open_widgets", None)
+        if saved is None:
+            ids = list(self.plugins)
+        elif isinstance(saved, str):
+            ids = [saved]
+        else:
+            ids = [str(value) for value in saved]
+        for widget_id in ids:
+            if widget_id in self.plugins:
+                self.open_widget(widget_id)
+
+    def set_theme(self, theme_id: str) -> None:
+        if theme_id not in THEMES:
+            return
+        self.theme_id = theme_id
+        self.settings.setValue("theme", theme_id)
+        for window in self.windows.values():
+            window.set_theme(self.theme)
+        if self.control is not None:
+            self.control.set_theme(self.theme)
+
+    def reload_plugins(self) -> None:
+        loader = PluginManager(widgets_directory())
+        self.plugins = loader.discover()
+        self.plugin_errors = loader.errors
+        for widget_id in list(self.windows):
+            if widget_id not in self.plugins:
+                self.close_widget(widget_id)
+        if self.control is not None:
+            self.control.rebuild_rows()
+        self.sync_control()
+
+    def sync_control(self) -> None:
+        if self.control is not None:
+            self.control.sync_checks()
+
+    def show_control(self) -> None:
+        if self.control is not None:
+            self.control.show()
+            self.control.raise_()
+            self.control.activateWindow()
+
+    def hide_to_tray(self) -> None:
+        if not self.tray_available:
+            self.quit()
+            return
+        self.hide_all()
+        if self.control is not None:
+            self.control.hide()
+
+    def setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_available = False
+            return
+        icon_path = resource_path("assets/app.ico")
+        icon = QIcon(icon_path) if os.path.exists(icon_path) else self.app.windowIcon()
+        self.tray = QSystemTrayIcon(icon, self.app)
+        menu = QMenu()
+        menu.addAction("Меню виджетов", self.show_control)
+        menu.addAction("Показать все", self.show_all)
+        menu.addAction("Скрыть все", self.hide_to_tray)
+        menu.addSeparator()
+        menu.addAction("Выход", self.quit)
+        self.tray.setContextMenu(menu)
+        self.tray_menu = menu
+        self.tray.setToolTip("Liquid Glass")
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+        self.tray_available = True
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_control()
+
+    def open_widgets_folder(self) -> None:
+        folder = widgets_directory()
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", str(folder)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(folder)])
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+
+    def create_widget_plugin(self) -> str | None:
+        """Создаёт новый файл виджета из шаблона и сразу открывает его."""
+        folder = widgets_directory()
+        template = folder / "_template.py"
+        if not template.exists():
+            self.plugin_errors.append(("widgets", "не найден _template.py"))
+            self.sync_control()
+            return None
+        base = f"widget_{datetime.now():%Y%m%d_%H%M%S}"
+        path = folder / f"{base}.py"
+        suffix = 1
+        while path.exists():
+            suffix += 1
+            path = folder / f"{base}_{suffix}.py"
+        try:
+            text = template.read_text(encoding="utf-8")
+            text = text.replace('WIDGET_ID = "my_widget"', f'WIDGET_ID = "{path.stem}"')
+            text = text.replace('WIDGET_NAME = "Мой виджет"', 'WIDGET_NAME = "Новый виджет"')
+            text = text.replace(
+                'super().__init__("Мой виджет", parent)',
+                'super().__init__("Новый виджет", parent)',
+            )
+            path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            self.plugin_errors.append((path.name, str(exc)))
+            self.sync_control()
+            return None
+        self.reload_plugins()
+        self.open_widget(path.stem)
+        return path.stem
+
+    def quit(self) -> None:
+        self.quitting = True
+        self.save_open_widgets()
+        if self.control is not None:
+            self.control.close()
+        for window in list(self.windows.values()):
+            window.close()
+        if self.tray is not None:
+            self.tray.hide()
+        self.settings.sync()
+        self.app.quit()
+
+
+class ControlCenter(QWidget):
+    """Главное меню: список виджетов из папки, темы, запуск и трей."""
+
+    SHADOW_MARGIN = 18
+
+    def __init__(self, manager: WidgetManager):
+        super().__init__()
+        self._manager = manager
+        self._theme = manager.theme
+        self._scale = 0.0
+        self._pinned = manager.is_control_pinned()
+        self._mask_size = None
+        self._blur_hwnd = 0
+        self._blur_applied = False
+        self._checks: dict[str, GlassCheckBox] = {}
+
+        self.setWindowTitle("Liquid Glass — меню виджетов")
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if self._pinned:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet("QWidget { background: transparent; }")
+
+        margin = self.SHADOW_MARGIN
+        root = QVBoxLayout(self)
+        root.setContentsMargins(margin, margin, margin, margin)
+        root.setSpacing(0)
+        self.card = GlassCard("Меню виджетов")
+        root.addWidget(self.card)
+
+        self.card.header.close_button.setToolTip("Скрыть меню в трей")
+        self.card.header.pin_button.setChecked(self._pinned)
+        self.card.header.pin_button.toggled.connect(self.set_pinned)
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        theme_label = QLabel("Тема")
+        theme_label.setObjectName("caption")
+        theme_row.addWidget(theme_label)
+        self.theme_combo = QComboBox()
+        for theme in THEMES.values():
+            self.theme_combo.addItem(theme.name, theme.id)
+        index = self.theme_combo.findData(manager.theme_id)
+        self.theme_combo.setCurrentIndex(max(0, index))
+        self.theme_combo.currentIndexChanged.connect(self._theme_changed)
+        theme_row.addWidget(self.theme_combo, 1)
+        self.card.body.addLayout(theme_row)
+
+        self.autostart = GlassCheckBox("Автозапуск при входе")
+        self.autostart.setChecked(is_startup_enabled())
+        self.autostart.toggled.connect(self._toggle_autostart)
+        self.card.body.addWidget(self.autostart)
+
+        self.list_widget = QWidget()
+        self.list_layout = QVBoxLayout(self.list_widget)
+        self.list_layout.setContentsMargins(0, 4, 0, 4)
+        self.list_layout.setSpacing(6)
+        self.card.body.addWidget(self.list_widget)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("caption")
+        self.status_label.setWordWrap(True)
+        self.card.body.addWidget(self.status_label)
+
+        row_one = QHBoxLayout()
+        row_one.setSpacing(8)
+        show_button = AnimatedButton("Показать все")
+        show_button.clicked.connect(self._manager.show_all)
+        hide_button = AnimatedButton("Скрыть все")
+        hide_button.clicked.connect(self._manager.hide_all)
+        row_one.addWidget(show_button)
+        row_one.addWidget(hide_button)
+        self.card.body.addLayout(row_one)
+
+        row_two = QHBoxLayout()
+        row_two.setSpacing(8)
+        refresh_button = AnimatedButton("Обновить")
+        refresh_button.clicked.connect(self.refresh_plugins)
+        new_button = AnimatedButton("Новый")
+        new_button.setToolTip("Создать файл нового виджета из шаблона")
+        new_button.clicked.connect(self._create_widget)
+        folder_button = AnimatedButton("Папка")
+        folder_button.clicked.connect(self._manager.open_widgets_folder)
+        row_two.addWidget(refresh_button)
+        row_two.addWidget(new_button)
+        row_two.addWidget(folder_button)
+        self.card.body.addLayout(row_two)
+
+        row_three = QHBoxLayout()
+        row_three.setSpacing(8)
+        tray_button = AnimatedButton("В трей")
+        tray_button.clicked.connect(self._manager.hide_to_tray)
+        quit_button = AnimatedButton("Выход")
+        quit_button.clicked.connect(self._manager.quit)
+        row_three.addWidget(tray_button)
+        row_three.addWidget(quit_button)
+        self.card.body.addLayout(row_three)
+
+        self.setMinimumSize(360, 420)
+        geometry = manager._load_control_geometry()
+        if geometry is None:
+            screen = QApplication.primaryScreen()
+            area = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+            width, height = 420, 560
+            geometry = QRect(
+                max(area.left() + 12, area.right() - width - 40),
+                max(area.top() + 40, area.top() + 60),
+                width,
+                height,
+            )
+        self.setGeometry(geometry)
+
+        self._resize_handles = [
+            ResizeHandle(self, Qt.Edge.LeftEdge, Qt.CursorShape.SizeHorCursor),
+            ResizeHandle(self, Qt.Edge.RightEdge, Qt.CursorShape.SizeHorCursor),
+            ResizeHandle(self, Qt.Edge.TopEdge, Qt.CursorShape.SizeVerCursor),
+            ResizeHandle(self, Qt.Edge.BottomEdge, Qt.CursorShape.SizeVerCursor),
+            ResizeHandle(
+                self,
+                Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+                Qt.CursorShape.SizeFDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+                Qt.CursorShape.SizeBDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+                Qt.CursorShape.SizeBDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+                Qt.CursorShape.SizeFDiagCursor,
+            ),
+        ]
+        self.rebuild_rows()
+        self.set_theme(self._theme)
+
+    def _theme_changed(self, index: int) -> None:
+        theme_id = self.theme_combo.itemData(index)
+        if theme_id:
+            self._manager.set_theme(str(theme_id))
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        if not set_startup_enabled(checked):
+            self.autostart.blockSignals(True)
+            self.autostart.setChecked(not checked)
+            self.autostart.blockSignals(False)
+
+    def set_theme(self, theme: Theme) -> None:
+        self._theme = theme
+        self.card.set_theme(theme)
+        self.card.setStyleSheet(theme_stylesheet(max(0.6, self._scale), theme))
+        index = self.theme_combo.findData(theme.id)
+        if index >= 0:
+            self.theme_combo.blockSignals(True)
+            self.theme_combo.setCurrentIndex(index)
+            self.theme_combo.blockSignals(False)
+        self.update()
+
+    def rebuild_rows(self) -> None:
+        while self.list_layout.count():
+            item = self.list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._checks = {}
+        for plugin in sorted(self._manager.plugins.values(), key=lambda p: p.name):
+            checkbox = GlassCheckBox(plugin.name)
+            checkbox.toggled.connect(
+                lambda checked, pid=plugin.id: self._manager.set_widget_visible(
+                    pid, checked
+                )
+            )
+            self.list_layout.addWidget(checkbox)
+            self._checks[plugin.id] = checkbox
+        self.sync_checks()
+
+    def sync_checks(self) -> None:
+        for widget_id, checkbox in self._checks.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(widget_id in self._manager.windows)
+            checkbox.blockSignals(False)
+        count = len(self._manager.windows)
+        errors = getattr(self._manager, "plugin_errors", [])
+        if errors:
+            self.status_label.setText(
+                "Ошибки плагинов: " + "; ".join(name for name, _ in errors)
+            )
+        else:
+            self.status_label.setText(f"Открыто виджетов: {count}")
+
+    def refresh_plugins(self) -> None:
+        self._manager.reload_plugins()
+
+    def _create_widget(self) -> None:
+        self._manager.create_widget_plugin()
+
+    def set_pinned(self, pinned: bool) -> None:
+        pinned = bool(pinned)
+        if self._pinned == pinned:
+            self.card.header.set_pinned(pinned)
+            return
+        self._pinned = pinned
+        geometry = self.geometry()
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, pinned)
+        self._blur_applied = False
+        self._blur_hwnd = 0
+        self._mask_size = None
+        if was_visible:
+            self.show()
+            self.setGeometry(geometry)
+        self.card.header.set_pinned(pinned)
+        if pinned and was_visible:
+            self.raise_()
+        self._manager.save_control_pinned(pinned)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        hwnd = int(self.winId())
+        if not self._blur_applied or hwnd != self._blur_hwnd:
+            self._blur_applied = True
+            self._blur_hwnd = hwnd
+            enable_native_blur(self)
+        self._apply_scale()
+
+    def _apply_scale(self) -> None:
+        available_w = max(1, self.width() - self.SHADOW_MARGIN * 2)
+        available_h = max(1, self.height() - self.SHADOW_MARGIN * 2)
+        scale = min(available_w / 420, available_h / 560)
+        scale = max(0.65, min(1.6, scale))
+        if abs(scale - self._scale) < 0.01:
+            return
+        self._scale = scale
+        self.card.apply_scale(scale)
+        self.card.setStyleSheet(theme_stylesheet(scale, self._theme))
+
+    def _position_resize_handles(self) -> None:
+        if not hasattr(self, "_resize_handles"):
+            return
+        width, height = self.width(), self.height()
+        edge, corner = 6, 10
+        geometries = (
+            (0, corner, edge, max(0, height - 2 * corner)),
+            (width - edge, corner, edge, max(0, height - 2 * corner)),
+            (corner, 0, max(0, width - 2 * corner), edge),
+            (corner, height - edge, max(0, width - 2 * corner), edge),
+            (0, 0, corner, corner),
+            (width - corner, 0, corner, corner),
+            (0, height - corner, corner, corner),
+            (width - corner, height - corner, corner, corner),
+        )
+        for handle, geometry in zip(self._resize_handles, geometries):
+            handle.setGeometry(*geometry)
+            handle.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_resize_handles()
+        radius = self.property("_roundMaskRadius")
+        if radius and self._mask_size != self.size():
+            self._mask_size = self.size()
+            _apply_round_mask(self, int(radius))
+        self._apply_scale()
+        self._manager.save_control_geometry(self.geometry())
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._manager.save_control_geometry(self.geometry())
+
+    def closeEvent(self, event) -> None:
+        self._manager.save_control_geometry(self.geometry())
+        if self._manager.quitting:
+            super().closeEvent(event)
+            return
+        if self._manager.tray_available:
+            self.hide()
+            event.ignore()
+            return
+        self._manager.quit()
+        event.ignore()
+
+    def paintEvent(self, event) -> None:
+        return
+
+
 def main() -> int:
     # Автозапуск можно включить/выключить без открытия окна — удобно для
     # установщика, ярлыка или скрипта первоначальной настройки.
@@ -2414,6 +3525,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Liquid Glass Dashboard")
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
 
     # Иконка лежит в assets/; внутри .exe PyInstaller распаковывает её
     # в sys._MEIPASS, поэтому путь строится через resource_path().
@@ -2433,10 +3545,17 @@ def main() -> int:
     app.setFont(font)
     app.setStyleSheet(APP_QSS)
 
-    window = MainDashboard()
-    # Страховка: останавливаем поток температуры и при выходе без closeEvent.
-    app.aboutToQuit.connect(window.temperature.stop)
-    window.show()
+    loader = PluginManager(widgets_directory())
+    plugins = loader.discover()
+    manager = WidgetManager(app, plugins)
+    manager.plugin_errors = loader.errors
+    manager.setup_tray()
+
+    manager.control = ControlCenter(manager)
+    manager.control.set_theme(manager.theme)
+    manager.control.show()
+    manager.restore_open_widgets()
+
     return app.exec()
 
 

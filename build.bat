@@ -23,6 +23,7 @@ pyinstaller ^
   --name="LiquidWidgets" ^
   --icon "assets\app.ico" ^
   --add-data "assets;assets" ^
+  --add-data "widgets;widgets" ^
   --hidden-import wmi ^
   --hidden-import pythoncom ^
   --hidden-import win32com.client ^

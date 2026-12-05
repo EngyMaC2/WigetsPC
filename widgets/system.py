@@ -1,0 +1,12 @@
+"""Виджет мониторинга CPU и RAM."""
+
+from liquid_api import SystemWidget
+
+WIDGET_ID = "system"
+WIDGET_NAME = "Система"
+DEFAULT_SIZE = (360, 270)
+MIN_SIZE = (300, 210)
+
+
+def create_widget(parent=None):
+    return SystemWidget(parent)

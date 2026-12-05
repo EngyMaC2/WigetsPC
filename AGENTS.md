@@ -2,9 +2,10 @@
 
 ## Project
 
-Liquid Glass Dashboard — single-file PyQt6 desktop dashboard (`main.py`) for
-Windows, packaged with PyInstaller (`build.bat`), with optional registry
-autostart. Assets live in `assets/` (app icon).
+Liquid Glass Dashboard — PyQt6 desktop app for Windows. It is no longer one
+dashboard window: each widget is an independent frameless top-level window,
+and `ControlCenter` is the main menu/tray controller. `main.py` contains the
+shared UI classes and `widgets/` contains one plugin module per widget.
 
 ## Setup
 
@@ -12,7 +13,7 @@ autostart. Assets live in `assets/` (app icon).
 python -m pip install -r requirements.txt
 ```
 
-Linux dev sandbox additionally needs Qt runtime libraries:
+Linux dev sandbox may need Qt runtime libraries:
 
 ```bash
 sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libxcb-cursor0
@@ -21,85 +22,75 @@ sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 
 ## Run / verify
 
 ```bash
-python main.py                            # normal run
-QT_QPA_PLATFORM=offscreen python main.py  # headless smoke test
+python main.py
+QT_QPA_PLATFORM=offscreen python main.py
 ```
 
-Headless rendering checks: create `MainDashboard`, `show()`, process events,
-then `widget.grab().save("/tmp/dashboard.png")`. The window background is fully
-transparent (corner alpha = 0), so composite the grab over a synthetic wallpaper
-before judging contrast. Check the corner **after** the settings overlay is
-constructed: a child overlay that is not explicitly hidden shows at (0,0) and
-paints a dark square in the corner.
+For headless checks, create `QApplication`, `PluginManager`, `WidgetManager`,
+then `ControlCenter(manager)` and `restore_open_widgets()`. Call `show()` and
+process events. `widget.grab()` composites a transparent top-level onto white
+offscreen, so judge dark-glass contrast only after checking the grab; on a real
+desktop the transparent margin shows the wallpaper/acrylic.
+
+Useful checks:
+
+- `ruff check main.py widgets`
+- `python -m py_compile main.py widgets/*.py`
+- clear `QSettings("LiquidGlass", "Dashboard")` before deterministic tests.
+- `timeout 4 python main.py` should exit 124 (event loop), with no traceback.
+
+## Architecture
+
+- `GlassCard(QFrame)` paints glass, border and top sheen; it owns `CardHeader`
+  and `body` layout. `QGraphicsDropShadowEffect` is the soft shadow.
+- `CardHeader` drags the top-level window (`startSystemMove`, with manual
+  fallback), pins it and closes/hides it. `HeaderButton` draws vector glyphs.
+- `WidgetWindow(QWidget)` wraps one plugin card in a transparent 18 px margin,
+  owns eight `ResizeHandle`s, persists geometry/pin state and re-applies blur.
+- `PluginManager` imports every non-underscore `.py` in `widgets/`. A plugin
+  exposes `WIDGET_ID`, `WIDGET_NAME`, `DEFAULT_SIZE`, `MIN_SIZE`, and
+  `create_widget(parent=None)`. Plugins import shared classes from
+  `liquid_api` (an alias for the running `main` module).
+- `WidgetManager` owns plugin registry, open windows, `QSettings`, themes,
+  tray, hide/show/quit and reload. `ControlCenter` is the glass menu with
+  checkboxes, theme combo, autostart, New/Refresh/Folder/Tray/Quit.
+- `MainDashboard`, `TitleBar` and `SettingsPopup` remain as legacy code for
+  compatibility; the running app uses `ControlCenter` and `WidgetWindow`.
+- Do not reintroduce `QScrollArea` in the widget path. If a card is too small,
+  the user resizes it; content scales down to the plugin `MIN_SIZE`.
+
+## Windows specifics
+
+- `enable_native_blur()` uses `SetWindowCompositionAttribute` with a dark
+  acrylic tint and then Windows 11 Mica/Acrylic via `DwmSetWindowAttribute`.
+  Win10 gets a window mask for rounded corners. Blur is re-applied whenever
+  `setWindowFlag()` recreates the native window.
+- WMI temperature: `MSAcpi_ThermalZoneTemperature` is tenths of Kelvin, so
+  `t / 10 - 273.15`; fallback is `psutil` sensors and OpenHardwareMonitor, then
+  `N/A`. Poll in `TemperatureWorker`, never on the GUI thread.
+- Autostart writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
+  value `LiquidWidgets`; CLI flags `--install-autostart` /
+  `--remove-autostart`; ControlCenter checkbox uses the same API.
+- Tray: `QSystemTrayIcon`; app uses `setQuitOnLastWindowClosed(False)`. Closing
+  a widget hides/removes it; closing the menu hides to tray. If tray is
+  unavailable, closing the menu quits.
+
+## Style / behavior
+
+- Window flags: `FramelessWindowHint | Tool`, plus `WindowStaysOnTopHint` when
+  pinned. `WA_TranslucentBackground` and `WA_NoSystemBackground` are required.
+- Card glass alpha ≈ 0.67 (hover ≈ 0.8), radius 20 px, 1 px white border and
+  a subtle top sheen. Keep enough opacity for white text over bright wallpaper.
+- `hoverProgress` animation is 200 ms; child Enter/Leave events are filtered to
+  avoid flicker.
+- All timers use `QTimer` (1 s clock/system, 2 s temperature worker). No busy
+  loops or sleeps in the GUI thread.
+- Geometry, pin and open-widget list persist via `QSettings`; `ControlCenter`
+  saves control geometry/pin too.
 
 ## Build
 
-`build.bat` runs PyInstaller: `--noconsole --onefile --name LiquidWidgets
---icon assets/app.ico --add-data "assets;assets"` plus hidden imports
-`wmi`, `pythoncom`, `win32com.client`. Load bundled files through
-`resource_path()` (uses `sys._MEIPASS`).
-
-## Autostart
-
-`winreg` (stdlib) writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-value `LiquidWidgets` (`APP_NAME`). API: `is_startup_enabled`, `add_to_startup`,
-`remove_from_startup`, `set_startup_enabled`. CLI flags:
-`--install-autostart` / `--remove-autostart`. The gear menu's
-`GlassCheckBox` in `SettingsPopup` binds to the registry; `MainDashboard`
-reverts the checkbox if the write fails. On non-Windows `winreg is None`, the
-checkbox is disabled and all functions return `False`.
-
-## Notes
-
-- Windows-only features are guarded: `enable_native_blur()` (acrylic via
-  `SetWindowCompositionAttribute` with ~25% dark tint; Windows 11 Mica/Acrylic
-  backdrop via `DwmSetWindowAttribute`; DWM rounded corners on Win11, window
-  mask on Win10) and WMI temperature readers.
-- `MainDashboard` is a `QMainWindow` with `FramelessWindowHint |
-  WindowStaysOnTopHint | Tool`, `WA_TranslucentBackground`,
-  `WA_NoSystemBackground`, an explicit transparent `central_widget`, and
-  `main_layout` margins 0. `QMainWindow` without a central widget or without
-  the transparent stylesheet can paint a black rectangle on Windows.
-- Frameless resize: eight transparent `ResizeHandle` widgets sit on the
-  perimeter (6 px edges, 10 px corners). They resize the window with
-  `setGeometry` and clamp to `minimumSize`; no WinAPI hook is involved, so a
-  native message cannot crash startup.
-- `GlassCard` paints its own background/border (QSS cannot animate rgba) and
-  animates `hoverProgress` for 200 ms: card color 30,30,30,0.7 → 50,50,50,0.8
-  and shadow blur 30 → 44. Enter/Leave of child widgets are filtered so hover
-  does not flicker. Do not add a `QFrame#card` background rule to `APP_QSS`.
-- `SettingsPopup` is a **child overlay** of `central_widget`, not a top-level
-  popup: `activateWindow()` in `event()` would steal focus from a separate
-  window. It paints its own rounded background, is explicitly hidden after
-  construction, and is closed by the app-level mouse-press filter.
-- `changeEvent()` rolls back `WindowMinimized` (the exact `event.ignore()`
-  snippet alone does not revert Qt state); `event()` handles
-  `WindowDeactivate` with `raise_()` + `activateWindow()`. Use PyQt6 enum
-  paths (`QEvent.Type.WindowDeactivate`, `Qt.WindowState.WindowMinimized`),
-  not PyQt5 aliases.
-- `set_always_on_top()` toggles `WindowStaysOnTopHint`, hides the menu, and
-  resets `_blur_applied`/`_blur_hwnd`, because Qt recreates the native window.
-- Launcher has four buttons; `IconButton` animates a blue glow
-  (`QGraphicsDropShadowEffect`) on hover. `AnimatedButton` draws its own
-  background and animates press/hover.
-- Temperature polling runs in `TemperatureWorker` (QThread). Always stop it via
-  `TempWidget.stop()`; `closeEvent` and `app.aboutToQuit` already do this.
-- Qt stylesheet supports `letter-spacing` in Qt6 (verified).
-- Layout is adaptive: `MainDashboard._layout_mode()` switches between the wide
-  3×2 grid (width ≥ 980 and landscape) and a stacked single column. Cards live
-  in a transparent `QScrollArea`, so small windows scroll instead of clipping.
-  Window minimum is 520×420 on purpose; do not raise it back to 1120×780.
-- Scaling: `scaled_stylesheet(scale)` rewrites every `px` in `APP_QSS`
-  (fonts, paddings, radii) for the 0.72–1.35 range. Widgets sized in code
-  (`TitleBar`, `HeaderButton`, `IconButton`, `AnimatedButton`, `MetricBar`,
-  card padding/shadow) expose `apply_scale()`. Clock font is
-  `min(width*0.09, height*0.13)`, clamped to 30–160 px, computed from the window
-  (never from the card) to avoid layout feedback loops.
-- `resizeEvent` only starts a 60 ms single-shot timer; the actual relayout runs
-  in `_apply_responsive()`. Keep it that way to avoid restyling on every pixel.
-- Stretch factors are equal per row/column (`setRowStretch` / `setColumnStretch`,
-  the QGridLayout equivalent of `setStretchFactor`) and are reset on rebuild.
-- Keep UI updates on QTimer; never block the GUI thread with WMI or sleeps.
-- Style values are fixed by the spec: card `rgba(30, 30, 30, 0.7)` (hover
-  `rgba(50, 50, 50, 0.8)`), border `rgba(255,255,255,0.1)`, radius 20 px,
-  black shadow blur 30 px (hover 44 px), offset 0,0.
+`build.bat` runs PyInstaller with `--onefile --noconsole`, bundles `assets` and
+`widgets`, and adds hidden imports `wmi`, `pythoncom`, `win32com.client`.
+`widgets_directory()` prefers an external `widgets/` folder next to the `.exe`
+when present, otherwise the bundled `sys._MEIPASS/widgets`.
