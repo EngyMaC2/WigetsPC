@@ -67,12 +67,12 @@ Useful checks:
 
 ## Windows specifics
 
-- `enable_native_blur()` uses `SetWindowCompositionAttribute` with
-  `ACCENT_ENABLE_BLURBEHIND` and a fully transparent gradient color, so the
-  whole top-level is blurred but not tinted; the tint comes only from
-  `GlassCard`. It then falls back to Windows 11 Mica/Acrylic via
-  `DwmSetWindowAttribute`. Win10 gets a window mask for rounded corners. Blur
-  is re-applied whenever `setWindowFlag()` recreates the native window.
+- Native DWM blur is **off by default** (`NATIVE_BLUR_ENABLED`): on some
+  Windows builds it paints the transparent top-level black. Opt in with
+  `LIQUID_GLASS_BLUR=1`. `enable_native_blur()` still contains the accent/Mica
+  code for that path. Every top-level paints via `clear_window_background()`
+  (`CompositionMode_Source` + transparent fill), so the area around cards is
+  truly transparent even if Qt leaves an opaque buffer.
 - WMI temperature: `MSAcpi_ThermalZoneTemperature` is tenths of Kelvin, so
   `t / 10 - 273.15`; fallback is `psutil` sensors and OpenHardwareMonitor, then
   `N/A`. Poll in `TemperatureWorker`, never on the GUI thread.

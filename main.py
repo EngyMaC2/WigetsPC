@@ -223,6 +223,17 @@ DEFAULT_THEME_ID = "graphite"
 # Сборка: pyinstaller --noconsole --onefile --name="LiquidWidgets" main.py
 APP_NAME = "LiquidWidgets"
 
+# Нативное размытие DWM на части сборок Windows заливает прозрачное окно
+# чёрным прямоугольником. По умолчанию оставляем фон полностью прозрачным:
+# стекло карточки и так полупрозрачное. Включить эксперимент можно явно:
+#   set LIQUID_GLASS_BLUR=1
+NATIVE_BLUR_ENABLED = os.environ.get("LIQUID_GLASS_BLUR", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
 # Вся стилизация вынесена в QSS; карточки рисуют стекло сами (GlassCard),
 # потому что их фон и тень анимируются при наведении.
 # Все размеры в px масштабируются функцией scaled_stylesheet() при resize.
@@ -566,6 +577,18 @@ def apply_shadow(
     return effect
 
 
+def clear_window_background(window: QWidget) -> None:
+    """Явно заливает фон top-level окна прозрачным цветом.
+
+    На Windows одного WA_TranslucentBackground иногда недостаточно: если
+    paintEvent ничего не рисует, непрозрачный буфер может остаться чёрным.
+    CompositionMode_Source заменяет пиксели, а не смешивает их с чёрным.
+    """
+    painter = QPainter(window)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    painter.fillRect(window.rect(), Qt.GlobalColor.transparent)
+
+
 # ---------------------------------------------------------------------------
 # Нативное размытие фона в Windows (acrylic / DWM)
 # ---------------------------------------------------------------------------
@@ -691,12 +714,12 @@ def _apply_acrylic(window: QWidget, hwnd: int) -> bool:
 def enable_native_blur(window: QWidget) -> bool:
     """Включает настоящее размытие фона (Acrylic/Mica). True при успехе.
 
-    Порядок: акрил через SetWindowCompositionAttribute (работает и на Win10,
-    и на Win11, включая прозрачные окна), затем системный backdrop Windows 11
-    (Mica → Acrylic) через DwmSetWindowAttribute. Если всё недоступно,
-    карточки остаются тёмным полупрозрачным стеклом на прозрачном окне.
+    По умолчанию выключено: на некоторых Windows-сборках DWM заливает
+    прозрачное окно чёрным. Включается переменной окружения
+    ``LIQUID_GLASS_BLUR=1``. При выключенном размытии окно остаётся полностью
+    прозрачным, а тёмное стекло рисует только GlassCard.
     """
-    if sys.platform != "win32":
+    if not NATIVE_BLUR_ENABLED or sys.platform != "win32":
         return False
     try:
         hwnd = int(window.winId())
@@ -2694,8 +2717,8 @@ class WidgetWindow(QWidget):
         super().keyPressEvent(event)
 
     def paintEvent(self, event) -> None:
-        # Фон окна не заливается: прозрачность нужна для акрила и рабочего стола.
-        return
+        # Фон окна не заливается: прозрачность нужна для рабочего стола.
+        clear_window_background(self)
 
     def mousePressEvent(self, event) -> None:
         event.accept()
@@ -3072,8 +3095,8 @@ class MainDashboard(QMainWindow):
 
     def paintEvent(self, event) -> None:
         # Главное окно полностью прозрачное: фон не заливается цветом.
-        # Размытие рабочего стола делает DWM (акрил), а "стекло" рисуют карточки.
-        return
+        # Стекло и тень рисуют только карточки.
+        clear_window_background(self)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -3731,7 +3754,7 @@ class ControlCenter(QWidget):
         event.ignore()
 
     def paintEvent(self, event) -> None:
-        return
+        clear_window_background(self)
 
 
 def main() -> int:
