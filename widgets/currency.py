@@ -26,7 +26,7 @@ MIN_SIZE = (280, 250)
 # резерв: он в windows-1251 и не содержит Previous, зато доступен без CDN.
 JSON_URL = "https://www.cbr-xml-daily.ru/daily_json.js"
 XML_URL = "https://www.cbr.ru/scripts/XML_daily.asp"
-DEFAULT_CODES = ["USD", "EUR", "CNY"]
+DEFAULT_CODES = ["USD", "EUR", "CNY", "KZT"]
 ALL_CODES = ["USD", "EUR", "CNY", "GBP", "JPY", "TRY", "KZT", "BYN"]
 CONVERT_CODES = ["RUB", *ALL_CODES]
 CURRENCY_NAMES = {
@@ -109,6 +109,8 @@ class CurrencyWidget(GlassCard):
         self._rows_layout.setHorizontalSpacing(8)
         self._rows_layout.setVerticalSpacing(5)
         self._rows_layout.setColumnStretch(1, 1)
+        self._rows_layout.setColumnMinimumWidth(2, 72)
+        self._rows_layout.setColumnMinimumWidth(3, 44)
         rates_layout.addWidget(self._rows_box)
 
         self._choices = QWidget()
@@ -295,11 +297,13 @@ class CurrencyWidget(GlassCard):
             name_label.setObjectName("dataCaption")
             value_label = QLabel("—")
             value_label.setObjectName("dataValue")
+            value_label.setMinimumWidth(72)
             value_label.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
             delta_label = QLabel("")
             delta_label.setObjectName("dataCaption")
+            delta_label.setMinimumWidth(44)
             delta_label.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
