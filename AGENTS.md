@@ -39,6 +39,23 @@ Useful checks:
 - clear `QSettings("LiquidGlass", "Dashboard")` before deterministic tests.
 - `timeout 4 python main.py` should exit 124 (event loop), with no traceback.
 
+## Themes and hover styles
+
+`Theme` is a frozen dataclass in `main.py` with both material and animation
+fields:
+
+- `style`: `frost`, `crystal`, `smoke`, `ripple`, `pearl` — controls the
+  painted glass gradient and highlights.
+- `hover_effect`: `sheen`, `glint`, `glow`, `ripple`, `wave` — controls the
+  hover animation.
+- `hover_duration`: per-theme animation length in ms.
+
+`GlassCard._paint_surface()` draws the material, and
+`GlassCard._paint_hover_effect()` dispatches on `hover_effect`. Cursor position
+is tracked through the child event filter for `glow`/`ripple`, so those effects
+follow the pointer. When adding a theme, update all `Theme` fields and the
+README style table.
+
 ## Architecture
 
 - `GlassCard(QFrame)` paints glass, border and top sheen; it owns `CardHeader`

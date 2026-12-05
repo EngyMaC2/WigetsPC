@@ -84,6 +84,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPalette,
     QPen,
+    QRadialGradient,
     QRegion,
     QRegularExpressionValidator,
 )
@@ -126,8 +127,12 @@ COLOR_RED = QColor(248, 113, 113)
 
 @dataclass(frozen=True)
 class Theme:
-    """Цвета одного оформления. Альфа карточки намеренно низкая: сквозь неё
-    должен просвечивать рабочий стол, а размытие добавляет акрил Windows."""
+    """Один современный стиль жидкого стекла.
+
+    ``style`` отвечает за фактуру поверхности, ``hover_effect`` — за характер
+    анимации при наведении. Цвета намеренно нейтральные: темы различаются
+    материалом и движением, а не цветной заливкой.
+    """
 
     id: str
     name: str
@@ -144,80 +149,115 @@ class Theme:
     border: QColor
     hover_border: QColor
     sheen_alpha: int
+    style: str = "frost"
+    hover_effect: str = "sheen"
+    hover_duration: int = 260
 
 
 THEMES: dict[str, Theme] = {
-    "graphite": Theme(
-        id="graphite",
-        name="Графит",
+    "frost": Theme(
+        id="frost",
+        name="Морозное стекло",
         text="#F2F5F8",
         muted="#A8B0BA",
         title="#FFFFFF",
         secondary="#D2D8E0",
-        accent="#8CC2FF",
-        accent_border="rgba(140, 194, 255, 0.75)",
+        accent="#BFD8FF",
+        accent_border="rgba(191, 216, 255, 0.78)",
         input_bg="rgba(255, 255, 255, 0.07)",
         input_border="rgba(255, 255, 255, 0.13)",
-        card=QColor(18, 18, 22, 172),
-        hover=QColor(42, 42, 50, 204),
-        border=QColor(255, 255, 255, 36),
-        hover_border=QColor(255, 255, 255, 58),
+        card=QColor(18, 20, 26, 168),
+        hover=QColor(44, 48, 58, 196),
+        border=QColor(255, 255, 255, 38),
+        hover_border=QColor(255, 255, 255, 64),
+        sheen_alpha=24,
+        style="frost",
+        hover_effect="sheen",
+        hover_duration=280,
+    ),
+    "crystal": Theme(
+        id="crystal",
+        name="Кристалл",
+        text="#EFF7FF",
+        muted="#A6B8CA",
+        title="#FFFFFF",
+        secondary="#D2E4F2",
+        accent="#CFE6FF",
+        accent_border="rgba(207, 230, 255, 0.82)",
+        input_bg="rgba(210, 235, 255, 0.07)",
+        input_border="rgba(220, 242, 255, 0.16)",
+        card=QColor(12, 16, 24, 150),
+        hover=QColor(34, 44, 58, 184),
+        border=QColor(210, 230, 255, 52),
+        hover_border=QColor(230, 244, 255, 96),
+        sheen_alpha=30,
+        style="crystal",
+        hover_effect="glint",
+        hover_duration=180,
+    ),
+    "smoke": Theme(
+        id="smoke",
+        name="Дымчатое стекло",
+        text="#F5F1EC",
+        muted="#B8AFA5",
+        title="#FFFFFF",
+        secondary="#DDD5CC",
+        accent="#D8D0C4",
+        accent_border="rgba(216, 208, 196, 0.76)",
+        input_bg="rgba(255, 245, 235, 0.06)",
+        input_border="rgba(255, 245, 235, 0.12)",
+        card=QColor(20, 18, 20, 178),
+        hover=QColor(46, 42, 44, 204),
+        border=QColor(255, 245, 235, 34),
+        hover_border=QColor(255, 245, 235, 70),
+        sheen_alpha=18,
+        style="smoke",
+        hover_effect="glow",
+        hover_duration=340,
+    ),
+    "ripple": Theme(
+        id="ripple",
+        name="Роса",
+        text="#ECFFFF",
+        muted="#A4C9C8",
+        title="#FFFFFF",
+        secondary="#C9E8E5",
+        accent="#A8E4E0",
+        accent_border="rgba(168, 228, 224, 0.78)",
+        input_bg="rgba(190, 255, 250, 0.06)",
+        input_border="rgba(200, 255, 250, 0.14)",
+        card=QColor(12, 24, 28, 160),
+        hover=QColor(32, 54, 60, 194),
+        border=QColor(180, 235, 240, 44),
+        hover_border=QColor(200, 255, 250, 78),
         sheen_alpha=22,
+        style="ripple",
+        hover_effect="ripple",
+        hover_duration=430,
     ),
-    "ocean": Theme(
-        id="ocean",
-        name="Океан",
-        text="#EAF7FF",
-        muted="#9FC3D5",
+    "pearl": Theme(
+        id="pearl",
+        name="Перламутр",
+        text="#F8F4FF",
+        muted="#B8AFC8",
         title="#FFFFFF",
-        secondary="#C8E4F2",
-        accent="#67D4FF",
-        accent_border="rgba(103, 212, 255, 0.78)",
-        input_bg="rgba(120, 210, 255, 0.09)",
-        input_border="rgba(160, 225, 255, 0.20)",
-        card=QColor(8, 30, 45, 172),
-        hover=QColor(22, 58, 78, 204),
-        border=QColor(160, 220, 255, 44),
-        hover_border=QColor(180, 235, 255, 68),
-        sheen_alpha=24,
-    ),
-    "aurora": Theme(
-        id="aurora",
-        name="Аврора",
-        text="#F6ECFF",
-        muted="#C0A8D8",
-        title="#FFFFFF",
-        secondary="#DCC8F0",
-        accent="#D19CFF",
-        accent_border="rgba(209, 156, 255, 0.78)",
-        input_bg="rgba(200, 150, 255, 0.09)",
-        input_border="rgba(220, 180, 255, 0.20)",
-        card=QColor(30, 15, 45, 172),
-        hover=QColor(62, 32, 86, 204),
-        border=QColor(220, 170, 255, 44),
-        hover_border=QColor(235, 195, 255, 68),
-        sheen_alpha=24,
-    ),
-    "mint": Theme(
-        id="mint",
-        name="Мята",
-        text="#ECFFF5",
-        muted="#A4D6BE",
-        title="#FFFFFF",
-        secondary="#C9F0DD",
-        accent="#6FE3B0",
-        accent_border="rgba(111, 227, 176, 0.78)",
-        input_bg="rgba(120, 255, 190, 0.08)",
-        input_border="rgba(150, 255, 205, 0.20)",
-        card=QColor(10, 35, 28, 172),
-        hover=QColor(25, 65, 50, 204),
-        border=QColor(160, 255, 210, 44),
-        hover_border=QColor(185, 255, 225, 68),
-        sheen_alpha=24,
+        secondary="#DDD4EA",
+        accent="#E8E2F5",
+        accent_border="rgba(232, 226, 245, 0.80)",
+        input_bg="rgba(240, 235, 255, 0.07)",
+        input_border="rgba(245, 240, 255, 0.15)",
+        card=QColor(26, 24, 32, 162),
+        hover=QColor(52, 48, 62, 196),
+        border=QColor(240, 235, 255, 42),
+        hover_border=QColor(250, 245, 255, 76),
+        sheen_alpha=28,
+        style="pearl",
+        hover_effect="wave",
+        hover_duration=360,
     ),
 }
 
-DEFAULT_THEME_ID = "graphite"
+DEFAULT_THEME_ID = "frost"
 
 # Имя приложения: значение в реестре автозапуска и AppUserModelID Windows.
 # Сборка: pyinstaller --noconsole --onefile --name="LiquidWidgets" main.py
@@ -473,6 +513,8 @@ def scaled_stylesheet(scale: float) -> str:
 def theme_stylesheet(scale: float, theme: Theme) -> str:
     """Масштабирует QSS и подменяет нейтральные цвета на цвета темы."""
     qss = scaled_stylesheet(scale)
+    accent = QColor(theme.accent)
+    accent_rgba = f"rgba({accent.red()}, {accent.green()}, {accent.blue()}, 0.28)"
     replacements = {
         "#E6E8EB": theme.text,
         "#F5F7FA": theme.title,
@@ -486,6 +528,8 @@ def theme_stylesheet(scale: float, theme: Theme) -> str:
         "rgba(255, 255, 255, 0.10)": theme.input_border,
         "rgba(130, 180, 255, 0.65)": theme.accent_border,
         "rgba(120, 180, 255, 0.45)": theme.accent_border,
+        "rgba(140, 194, 255, 0.28)": accent_rgba,
+        "rgba(140, 194, 255, 0.75)": theme.accent_border,
         "#8CC2FF": theme.accent,
     }
     for source, target in replacements.items():
@@ -906,12 +950,12 @@ class TemperatureWorker(QThread):
 # ---------------------------------------------------------------------------
 
 class GlassCard(QFrame):
-    """Карточка из матового стекла с плавным hover-эффектом.
+    """Карточка из матового стекла с разными hover-анимациями.
 
-    Фон и рамка рисуются вручную: QSS не умеет анимировать rgba. Свойство
-    hoverProgress (0..1) за 200 мс одновременно меняет прозрачность карточки
-    и размытие тени. Альфа подобрана так, чтобы стекло оставалось тёмным даже
-    на светлых обоях, но рабочий стол и акрил были заметны.
+    Темы различаются не цветом, а фактурой стекла (``style``) и характером
+    движения при наведении (``hover_effect``). Общий прогресс ``hoverProgress``
+    плавно меняется 0..1, а каждый стиль использует его по-своему: блик,
+    кристаллический отблеск, мягкое свечение, круги на воде или волну.
     """
 
     def __init__(self, title: str, parent: QWidget | None = None):
@@ -923,10 +967,14 @@ class GlassCard(QFrame):
         self._hover_color = QColor(self._theme.hover)
         self._base_border = QColor(self._theme.border)
         self._hover_border = QColor(self._theme.hover_border)
+        self._accent = QColor(self._theme.accent)
+        self._style = self._theme.style
+        self._hover_effect = self._theme.hover_effect
         self._radius = 20
         self._shadow_base = 30.0
         self._hover = 0.0
         self._hover_target = 0.0
+        self._hover_pos = QPointF(-1.0, -1.0)
 
         # Чёрная тень с размытием 30px и смещением 0,0: карточка "парит"
         # над рабочим столом, не смещаясь визуально ни в одну сторону.
@@ -937,7 +985,7 @@ class GlassCard(QFrame):
         self.setGraphicsEffect(self._shadow)
 
         self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
-        self._hover_anim.setDuration(200)
+        self._hover_anim.setDuration(self._theme.hover_duration)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.body = QVBoxLayout(self)
@@ -949,12 +997,16 @@ class GlassCard(QFrame):
         self.body.addWidget(self.header)
 
     def set_theme(self, theme: Theme) -> None:
-        """Применяет цвета темы к стеклу; QSS темы ставит окно-контейнер."""
+        """Применяет стиль стекла и длительность его hover-анимации."""
         self._theme = theme
         self._base_color = QColor(theme.card)
         self._hover_color = QColor(theme.hover)
         self._base_border = QColor(theme.border)
         self._hover_border = QColor(theme.hover_border)
+        self._accent = QColor(theme.accent)
+        self._style = theme.style
+        self._hover_effect = theme.hover_effect
+        self._hover_anim.setDuration(theme.hover_duration)
         self.update()
 
     def add_caption(self, text: str) -> QLabel:
@@ -979,12 +1031,16 @@ class GlassCard(QFrame):
     def eventFilter(self, obj, event) -> bool:
         if event.type() == QEvent.Type.ChildAdded:
             self._watch_child(event.child())
+        elif event.type() == QEvent.Type.MouseMove:
+            self._update_hover_pos()
+            self.update()
         elif event.type() in (QEvent.Type.Enter, QEvent.Type.Leave):
             # Ждём, пока Qt обновит положение курсора, и проверяем геометрию.
             QTimer.singleShot(0, self._sync_hover)
         return super().eventFilter(obj, event)
 
     def enterEvent(self, event) -> None:
+        self._update_hover_pos()
         self._set_hover_target(1.0)
         super().enterEvent(event)
 
@@ -992,8 +1048,20 @@ class GlassCard(QFrame):
         QTimer.singleShot(0, self._sync_hover)
         super().leaveEvent(event)
 
+    def mouseMoveEvent(self, event) -> None:
+        self._hover_pos = event.position()
+        self.update()
+        super().mouseMoveEvent(event)
+
+    def _update_hover_pos(self) -> None:
+        pos = self.mapFromGlobal(QCursor.pos())
+        if self.rect().contains(pos):
+            self._hover_pos = QPointF(pos)
+
     def _sync_hover(self) -> None:
         inside = self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+        if inside:
+            self._update_hover_pos()
         self._set_hover_target(1.0 if inside else 0.0)
 
     def _set_hover_target(self, target: float) -> None:
@@ -1031,10 +1099,158 @@ class GlassCard(QFrame):
         self.body.setSpacing(max(4, round(10 * scale)))
         self.header.apply_scale(scale)
 
+    @staticmethod
+    def _with_alpha(color: QColor, alpha: int) -> QColor:
+        result = QColor(color)
+        result.setAlpha(max(0, min(255, int(alpha))))
+        return result
+
+    def _hover_center(self, rect: QRectF) -> QPointF:
+        if self._hover_pos.x() >= 0:
+            return self._hover_pos
+        return rect.center()
+
+    def _paint_surface(
+        self, painter: QPainter, rect: QRectF, path: QPainterPath, background: QColor
+    ) -> None:
+        painter.save()
+        painter.setClipPath(path)
+
+        if self._style == "crystal":
+            glass = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            glass.setColorAt(0.0, background.lighter(132))
+            glass.setColorAt(0.42, background)
+            glass.setColorAt(1.0, background.darker(120))
+            painter.fillRect(rect, glass)
+            edge = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            edge.setColorAt(0.0, QColor(255, 255, 255, 0))
+            edge.setColorAt(0.32, QColor(255, 255, 255, 28))
+            edge.setColorAt(0.5, QColor(255, 255, 255, 0))
+            painter.fillRect(rect, edge)
+        elif self._style == "smoke":
+            glass = QRadialGradient(rect.center(), max(rect.width(), rect.height()) * 0.72)
+            glass.setColorAt(0.0, background.lighter(114))
+            glass.setColorAt(0.55, background)
+            glass.setColorAt(1.0, background.darker(116))
+            painter.fillRect(rect, glass)
+        elif self._style == "ripple":
+            center = self._hover_center(rect)
+            glass = QRadialGradient(center, max(rect.width(), rect.height()) * 0.8)
+            glass.setColorAt(0.0, background.lighter(118))
+            glass.setColorAt(0.6, background)
+            glass.setColorAt(1.0, background.darker(108))
+            painter.fillRect(rect, glass)
+        elif self._style == "pearl":
+            glass = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            glass.setColorAt(0.0, background.lighter(112))
+            glass.setColorAt(0.38, background)
+            glass.setColorAt(0.7, background.lighter(104))
+            glass.setColorAt(1.0, background.darker(108))
+            painter.fillRect(rect, glass)
+            iridescence = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            iridescence.setColorAt(0.0, QColor(255, 238, 248, 10))
+            iridescence.setColorAt(0.5, QColor(235, 245, 255, 8))
+            iridescence.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.fillRect(rect, iridescence)
+        else:
+            glass = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
+            glass.setColorAt(0.0, background.lighter(112))
+            glass.setColorAt(0.55, background)
+            glass.setColorAt(1.0, background.darker(110))
+            painter.fillRect(rect, glass)
+
+        # Общий верхний блик: у всех стилей стекло чуть светлее сверху.
+        sheen = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
+        sheen.setColorAt(
+            0.0,
+            QColor(255, 255, 255, round(self._theme.sheen_alpha + 10 * self._hover)),
+        )
+        sheen.setColorAt(0.48, QColor(255, 255, 255, 0))
+        painter.fillRect(rect, sheen)
+        painter.restore()
+
+    def _paint_hover_effect(
+        self, painter: QPainter, rect: QRectF, path: QPainterPath
+    ) -> None:
+        t = self._hover
+        if t <= 0.002:
+            return
+        painter.save()
+        painter.setClipPath(path)
+        max_dim = max(rect.width(), rect.height())
+        center = self._hover_center(rect)
+
+        if self._hover_effect == "sheen":
+            # Морозное стекло: по диагонали проходит мягкая световая полоса.
+            pos = 0.12 + 0.76 * t
+            band = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            band.setColorAt(0.0, QColor(255, 255, 255, 0))
+            left = max(0.0, pos - 0.18)
+            right = min(1.0, pos + 0.18)
+            if left > 0.0:
+                band.setColorAt(left, QColor(255, 255, 255, 0))
+            band.setColorAt(pos, QColor(255, 255, 255, round(86 * t)))
+            if right < 1.0:
+                band.setColorAt(right, QColor(255, 255, 255, 0))
+            band.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.fillRect(rect, band)
+
+        elif self._hover_effect == "glint":
+            # Кристалл: отблеск скользит по верхней кромке, кромка ярче.
+            glint_center = QPointF(
+                rect.left() + rect.width() * (0.12 + 0.72 * t),
+                rect.top() + rect.height() * (0.12 + 0.08 * t),
+            )
+            glint = QRadialGradient(glint_center, max_dim * (0.1 + 0.46 * t))
+            glint.setColorAt(0.0, QColor(255, 255, 255, round(110 * t)))
+            glint.setColorAt(0.35, QColor(225, 242, 255, round(48 * t)))
+            glint.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.fillRect(rect, glint)
+            streak = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            streak.setColorAt(0.0, QColor(255, 255, 255, 0))
+            streak.setColorAt(0.42, QColor(255, 255, 255, round(58 * t)))
+            streak.setColorAt(0.55, QColor(255, 255, 255, 0))
+            painter.fillRect(rect, streak)
+
+        elif self._hover_effect == "glow":
+            # Дым: мягкое облако света следует за курсором.
+            glow = QRadialGradient(center, max_dim * (0.16 + 0.52 * t))
+            glow.setColorAt(0.0, QColor(255, 245, 235, round(54 * t)))
+            glow.setColorAt(0.42, self._with_alpha(self._accent, round(26 * t)))
+            glow.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.fillRect(rect, glow)
+
+        elif self._hover_effect == "ripple":
+            # Роса: от курсора расходятся круги, как по воде.
+            for index in range(3):
+                radius = max_dim * (0.1 + 0.46 * t + index * 0.13)
+                alpha = round(92 * t * (1.0 - index * 0.26))
+                painter.setPen(QPen(QColor(220, 255, 252, max(0, alpha)), 1.2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(center, radius, radius)
+            drop = QRadialGradient(center, max_dim * (0.08 + 0.18 * t))
+            drop.setColorAt(0.0, QColor(235, 255, 253, round(74 * t)))
+            drop.setColorAt(1.0, QColor(235, 255, 253, 0))
+            painter.fillRect(rect, drop)
+
+        elif self._hover_effect == "wave":
+            # Перламутр: по поверхности прокатывается радужная волна.
+            wave = QLinearGradient(0.0, 0.0, rect.width(), rect.height())
+            stops = [
+                (0.0, QColor(255, 255, 255, 0)),
+                (0.22 + 0.18 * t, QColor(255, 235, 248, round(34 * t))),
+                (0.46 + 0.18 * t, QColor(235, 245, 255, round(46 * t))),
+                (0.7 + 0.18 * t, QColor(245, 235, 255, round(30 * t))),
+                (1.0, QColor(255, 255, 255, 0)),
+            ]
+            for position, color in sorted(stops, key=lambda item: item[0]):
+                wave.setColorAt(min(1.0, position), color)
+            painter.fillRect(rect, wave)
+
+        painter.restore()
+
     def paintEvent(self, event) -> None:
-        # QGraphicsBlurEffect размывает только содержимое самого виджета, а не
-        # рабочий стол за окном, поэтому настоящий blur фона делает DWM (акрил).
-        # Здесь рисуем стекло: фон, рамку и градиент-блик сверху.
+        # Фон и рамка рисуются вручную: QSS не умеет анимировать rgba.
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -1044,23 +1260,13 @@ class GlassCard(QFrame):
 
         background = _mix_color(self._base_color, self._hover_color, self._hover)
         border = _mix_color(self._base_border, self._hover_border, self._hover)
-        painter.fillPath(path, background)
-        painter.setPen(QPen(border, 1.0))
+        self._paint_surface(painter, rect, path, background)
+        self._paint_hover_effect(painter, rect, path)
+
+        border_width = 1.0 + (0.6 * self._hover if self._style == "crystal" else 0.0)
+        painter.setPen(QPen(border, border_width))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
-
-        sheen = QLinearGradient(0, 0, 0, self.height())
-        sheen.setColorAt(
-            0.0,
-            QColor(
-                255,
-                255,
-                255,
-                round(self._theme.sheen_alpha + 10 * self._hover),
-            ),
-        )
-        sheen.setColorAt(0.5, QColor(255, 255, 255, 0))
-        painter.fillPath(path, sheen)
 
 
 class MetricBar(QWidget):
@@ -3503,7 +3709,7 @@ class ControlCenter(QWidget):
 
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)
-        theme_label = QLabel("Тема")
+        theme_label = QLabel("Стиль стекла")
         theme_label.setObjectName("caption")
         theme_row.addWidget(theme_label)
         self.theme_combo = QComboBox()
