@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,16 @@ WIDGET_ID = "notes"
 WIDGET_NAME = "Быстрая заметка"
 DEFAULT_SIZE = (380, 360)
 MIN_SIZE = (300, 260)
+
+# Параметры захвата повторяют прежний listen(timeout=6, phrase_time_limit=20)
+# и стандартную паузу SpeechRecognition 0.8 с.
+AUDIO_RATE = 16000
+AUDIO_CHANNELS = 1
+AUDIO_SAMPLE_WIDTH = 2
+AUDIO_BLOCK_MS = 30
+AUDIO_LISTEN_TIMEOUT = 6.0
+AUDIO_PHRASE_LIMIT = 20.0
+AUDIO_PAUSE_THRESHOLD = 0.8
 
 # Если микрофон не успел остановиться за отведённое время, поток нельзя
 # удалять вместе с окном: QThread упадёт с «Destroyed while running».
@@ -42,18 +53,44 @@ class _SpeechWorker(QThread):
 
     def run(self) -> None:
         try:
-            import pyaudio  # проверяем, что есть доступ к микрофону
+            sr, sd, np = self._load_audio_stack()
+        except Exception as exc:  # noqa: BLE001 — установка/PortAudio могут падать
+            if not self._cancelled:
+                self.failed.emit(str(exc))
+            return
+        if self._cancelled:
+            return
+        try:
+            recognizer = sr.Recognizer()
+            audio = self._record(recognizer, sr, sd, np)
+            if audio is None or self._cancelled:
+                return
+            text = recognizer.recognize_google(audio, language="ru-RU")
+            if not self._cancelled:
+                self.recognized.emit(text)
+        except Exception as exc:  # noqa: BLE001 — микрофон/сеть могут быть недоступны
+            if not self._cancelled:
+                self.failed.emit(str(exc))
+
+    def _load_audio_stack(self):
+        """Импортирует sounddevice для захвата; при отсутствии — ставит pip."""
+        try:
+            import numpy as np
+            import sounddevice as sd
             import speech_recognition as sr
+
+            return sr, sd, np
         except (ImportError, OSError):
-            self.status.emit("Устанавливаю SpeechRecognition и PyAudio…")
+            self.status.emit("Устанавливаю SpeechRecognition, sounddevice и numpy…")
             command = [
                 sys.executable,
                 "-m",
                 "pip",
                 "install",
                 "--disable-pip-version-check",
-                "SpeechRecognition",
-                "PyAudio",
+                "SpeechRecognition>=3.10",
+                "sounddevice>=0.4",
+                "numpy",
             ]
             try:
                 result = subprocess.run(
@@ -63,35 +100,90 @@ class _SpeechWorker(QThread):
                     timeout=180,
                     check=False,
                 )
-            except Exception as exc:  # noqa: BLE001 — pip может зависнуть/не запуститься
-                self.failed.emit(f"Не удалось запустить pip: {exc}")
-                return
+            except Exception as exc:
+                raise RuntimeError(f"Не удалось запустить pip: {exc}") from exc
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout or "").strip()[-500:]
-                self.failed.emit(
-                    "Не удалось установить зависимости для микрофона. "
-                    + detail
+                raise RuntimeError(
+                    "Не удалось установить зависимости для микрофона. " + detail
                 )
-                return
             try:
-                import pyaudio  # noqa: F401
+                import numpy as np
+                import sounddevice as sd
                 import speech_recognition as sr
-            except (ImportError, OSError) as exc:
-                self.failed.emit(f"Зависимости установлены, но микрофон недоступен: {exc}")
-                return
 
+                return sr, sd, np
+            except (ImportError, OSError) as exc:
+                raise RuntimeError(
+                    f"Зависимости установлены, но микрофон недоступен: {exc}"
+                ) from exc
+
+    def _record(self, recognizer, sr, sd, np):
+        """Пишет фразу через sounddevice и возвращает готовый sr.AudioData.
+
+        Аналог recognizer.listen: до 6 с ждём начало речи, затем пишем не
+        дольше 20 с и останавливаемся после 0.8 с тишины. RMS считается по
+        блокам 30 мс, поэтому GUI-поток не блокируется.
+        """
         if self._cancelled:
-            return
-        try:
-            recognizer = sr.Recognizer()
-            with sr.Microphone() as source:
-                audio = recognizer.listen(source, timeout=6, phrase_time_limit=20)
-            text = recognizer.recognize_google(audio, language="ru-RU")
-            if not self._cancelled:
-                self.recognized.emit(text)
-        except Exception as exc:  # noqa: BLE001 — микрофон/сеть могут быть недоступны
-            if not self._cancelled:
-                self.failed.emit(str(exc))
+            return None
+        threshold = float(getattr(recognizer, "energy_threshold", 300.0) or 300.0)
+        block_frames = max(1, int(AUDIO_RATE * AUDIO_BLOCK_MS / 1000))
+        chunks = []
+        pending_silence = []
+        speech_started = False
+        speech_started_at = 0.0
+        silence_since = None
+        started_at = time.monotonic()
+
+        stream = sd.InputStream(
+            samplerate=AUDIO_RATE,
+            channels=AUDIO_CHANNELS,
+            dtype="int16",
+            blocksize=block_frames,
+        )
+        with stream:
+            while not self._cancelled:
+                block, _overflowed = stream.read(block_frames)
+                if self._cancelled:
+                    return None
+                samples = np.asarray(block, dtype=np.int16)
+                if samples.size:
+                    rms = float(
+                        np.sqrt(np.mean(np.square(samples.astype(np.float64))))
+                    )
+                else:
+                    rms = 0.0
+                now = time.monotonic()
+
+                if not speech_started:
+                    if rms >= threshold:
+                        speech_started = True
+                        speech_started_at = now
+                        chunks.append(samples.copy())
+                    elif now - started_at >= AUDIO_LISTEN_TIMEOUT:
+                        raise sr.WaitTimeoutError("Речь не обнаружена")
+                    continue
+
+                if rms < threshold:
+                    if silence_since is None:
+                        silence_since = now
+                    pending_silence.append(samples.copy())
+                    if now - silence_since >= AUDIO_PAUSE_THRESHOLD:
+                        break
+                else:
+                    if pending_silence:
+                        chunks.extend(pending_silence)
+                        pending_silence.clear()
+                    silence_since = None
+                    chunks.append(samples.copy())
+                if now - speech_started_at >= AUDIO_PHRASE_LIMIT:
+                    break
+
+        if not chunks:
+            raise sr.WaitTimeoutError("Речь не обнаружена")
+        recording = np.concatenate(chunks, axis=0)
+        return sr.AudioData(recording.tobytes(), AUDIO_RATE, AUDIO_SAMPLE_WIDTH)
 
 
 class NotesWidget(GlassCard):
@@ -186,7 +278,7 @@ class NotesWidget(GlassCard):
         worker.stop()
         if worker.wait(1500):
             return
-        # Микрофон/PyAudio не всегда прерывается сразу. Отвязываем поток от
+        # Микрофон/PortAudio не всегда прерывается сразу. Отвязываем поток от
         # окна и держим ссылку до finished, иначе Qt уничтожит работающий QThread.
         worker.setParent(None)
         _ORPHAN_WORKERS.add(worker)

@@ -32,7 +32,9 @@ pyinstaller ^
   --hidden-import win32process ^
   --hidden-import openpyxl ^
   --hidden-import speech_recognition ^
-  --hidden-import pyaudio ^
+  --hidden-import sounddevice ^
+  --hidden-import numpy ^
+  --collect-all sounddevice ^
   main.py
 
 if errorlevel 1 (

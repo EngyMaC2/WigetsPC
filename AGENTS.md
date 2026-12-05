@@ -137,8 +137,11 @@ README style table.
   successful frame because Windows often returns black for a minimized window;
   the UI labels that state. Selection is done on a captured image, not with a
   screen overlay.
-- Notes auto-installs `SpeechRecognition` + `PyAudio` in `_SpeechWorker` on the
-  first microphone click; keep this off the GUI thread.
+- Notes auto-installs `SpeechRecognition` + `sounddevice` + `numpy` in
+  `_SpeechWorker` on the first microphone click; keep this off the GUI thread.
+  PyAudio is intentionally not used (no Python 3.14 wheels): capture via
+  `sounddevice.InputStream`, VAD by RMS, then pass `sr.AudioData` to
+  `recognize_google`. Preserve the old 6 s wait / 20 s phrase / 0.8 s pause.
 - Geometry, pin and open-widget list persist via `QSettings`; `ControlCenter`
   saves control geometry/pin too.
 
@@ -147,6 +150,6 @@ README style table.
 `build.bat` runs PyInstaller with `--onefile --noconsole`, bundles `assets` and
 `widgets`, and adds hidden imports `wmi`, `pythoncom`, `win32com.client`,
 `win32gui`, `win32ui`, `win32process`, `openpyxl`, `speech_recognition`,
-`pyaudio`.
+`sounddevice`, `numpy`.
 `widgets_directory()` prefers an external `widgets/` folder next to the `.exe`
 when present, otherwise the bundled `sys._MEIPASS/widgets`.

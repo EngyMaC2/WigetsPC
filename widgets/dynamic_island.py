@@ -410,10 +410,12 @@ class DynamicIslandCard(GlassCard):
 
     def _voice_hint(self) -> None:
         try:
+            import numpy  # noqa: F401
+            import sounddevice  # noqa: F401
             import speech_recognition  # noqa: F401
-        except ImportError:
+        except (ImportError, OSError):
             self._assistant_status.setText(
-                "Голос: установите SpeechRecognition и PyAudio"
+                "Голос: установите SpeechRecognition, sounddevice и numpy"
             )
             return
         self._assistant_status.setText(

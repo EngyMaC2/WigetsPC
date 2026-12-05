@@ -126,10 +126,12 @@ CNY, GBP, JPY, TRY, KZT, BYN и RUB. Расчёт идёт по живым ку�
 показывает последний удачный кадр — так фрагмент остаётся видимым. Для
 защищённых окон (некоторые игры и DRM-приложения) захват может быть запрещён.
 
-Для голосовой диктовки в заметках нужны `SpeechRecognition` и `PyAudio`.
-При первом нажатии «Голос» виджет сам запускает их установку через `pip` в
-фоновом потоке; после установки запись начинается автоматически. На Windows
-`PyAudio` ставится колесом, на Linux дополнительно нужен `portaudio19-dev`.
+Для голосовой диктовки в заметках нужны `SpeechRecognition`, `sounddevice` и
+`numpy`. При первом нажатии «Голос» виджет сам запускает их установку через
+`pip` в фоновом потоке; после установки запись начинается автоматически.
+`PyAudio` больше не используется: запись идёт через PortAudio/sounddevice, а
+SpeechRecognition получает готовый `sr.AudioData`. На Linux нужен системный
+пакет `libportaudio2` (для сборки — `portaudio19-dev`).
 Dynamic Island перетаскивается за верхнюю полосу, раскрывается кликом и
 принимает файлы из Проводника; файлы можно сразу положить в буфер обмена. Вместо демонстрационного трека показывает живые CPU/RAM.
 
@@ -184,7 +186,8 @@ pyinstaller --noconsole --onefile --name="LiquidWidgets" ^
   --add-data "widgets;widgets" ^
   --hidden-import wmi --hidden-import pythoncom --hidden-import win32com.client ^
   --hidden-import win32gui --hidden-import win32ui --hidden-import win32process ^
-  --hidden-import openpyxl --hidden-import speech_recognition --hidden-import pyaudio ^
+  --hidden-import openpyxl --hidden-import speech_recognition ^
+  --hidden-import sounddevice --hidden-import numpy --collect-all sounddevice ^
   main.py
 ```
 
