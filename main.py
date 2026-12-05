@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Liquid Glass Dashboard — единый дашборд для Windows на PyQt6.
 
-Стиль "Liquid Glass": безрамочное окно с прозрачным фоном, настоящее размытие
-фона (acrylic/DWM) и карточки из матового тёмного стекла со скруглёнными
-углами и мягкими тенями.
+Стиль "Liquid Glass": безрамочное окно с прозрачным фоном, системное размытие
+(acrylic/DWM) и карточки из матового тёмного стекла со скруглёнными углами,
+мягкими тенями и светлой рамкой-бликом.
+
+Дополнительно:
+    * автозапуск через HKEY_CURRENT_USER\\...\\Run (переключатель в шапке);
+    * сборка в один .exe через PyInstaller (см. build.bat), ресурсы ищутся
+      с учётом sys._MEIPASS.
 
 Запуск:
     python main.py
+    python main.py --install-autostart
+    python main.py --remove-autostart
 """
 
 from __future__ import annotations
@@ -22,6 +29,25 @@ import webbrowser
 from datetime import datetime
 
 import psutil
+
+# wmi/pythoncom/winreg существуют только в Windows. Импортируем их на верхнем
+# уровне (а не внутри функций), чтобы PyInstaller увидел зависимости и включил
+# их в .exe; на других ОС просто получаем None.
+try:
+    import pythoncom
+except ImportError:
+    pythoncom = None
+
+try:
+    import wmi
+except ImportError:
+    wmi = None
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
 from PyQt6.QtCore import (
     QEasingCurve,
     QPoint,
@@ -38,6 +64,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QFont,
+    QIcon,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -134,11 +161,17 @@ QLabel#resultValue {
     font-weight: 600;
 }
 
-/* Карточка из матового стекла */
+/* Карточка из матового стекла: полупрозрачный фон, блик по рамке, радиус 20px */
 QFrame#card {
-    background-color: rgba(30, 30, 30, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(25, 25, 25, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 20px;
+}
+
+QLabel#startupLabel {
+    color: rgba(255, 255, 255, 0.45);
+    font-size: 11px;
+    font-weight: 500;
 }
 
 QLineEdit {
@@ -250,6 +283,31 @@ def format_money(value: float) -> str:
     """Форматирует сумму в рублях: 12345.6 -> '12 345,60 ₽'."""
     formatted = f"{value:,.2f}".replace(",", " ").replace(".", ",")
     return f"{formatted} ₽"
+
+
+def resource_path(relative_path: str) -> str:
+    """Путь к ресурсу и в исходниках, и внутри onefile-сборки PyInstaller.
+
+    PyInstaller распаковывает --add-data во временную папку sys._MEIPASS,
+    поэтому иконку и прочие файлы нужно искать именно там.
+    """
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, relative_path)
+
+
+def apply_shadow(
+    widget: QWidget,
+    blur: float = 20,
+    offset: tuple[float, float] = (0.0, 0.0),
+    alpha: int = 160,
+) -> QGraphicsDropShadowEffect:
+    """Вешает на виджет мягкую чёрную тень (эффект парящего стекла)."""
+    effect = QGraphicsDropShadowEffect(widget)
+    effect.setBlurRadius(blur)
+    effect.setOffset(*offset)
+    effect.setColor(QColor(0, 0, 0, alpha))
+    widget.setGraphicsEffect(effect)
+    return effect
 
 
 # ---------------------------------------------------------------------------
@@ -433,9 +491,7 @@ def _read_wmi_acpi_temperature() -> float | None:
         °C = CurrentTemperature / 10 - 273.15
     Часто требует прав администратора; при ошибке возвращаем None.
     """
-    try:
-        import wmi  # пакет wmi (pywin32), доступен только в Windows
-    except ImportError:
+    if wmi is None:
         return None
 
     global _wmi_connection, _wmi_retry_at
@@ -467,9 +523,7 @@ def _read_wmi_acpi_temperature() -> float | None:
 
 def _read_openhardwaremonitor_temperature() -> float | None:
     """Резервный источник — OpenHardwareMonitor/LibreHardwareMonitor (если запущен)."""
-    try:
-        import wmi
-    except ImportError:
+    if wmi is None:
         return None
 
     global _ohm_connection, _ohm_retry_at
@@ -513,15 +567,13 @@ def read_cpu_temperature() -> float | None:
 
 def _co_initialize():
     """Инициализирует COM в текущем потоке — WMI требует этого в QThread."""
-    if sys.platform != "win32":
+    if pythoncom is None:
         return None
     try:
-        import pythoncom
-
         pythoncom.CoInitialize()
-        return pythoncom
-    except Exception:  # noqa: BLE001 — pythoncom может отсутствовать
+    except Exception:  # noqa: BLE001 — COM мог быть уже инициализирован
         return None
+    return pythoncom
 
 
 class TemperatureWorker(QThread):
@@ -573,12 +625,9 @@ class GlassCard(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-        # Мягкая тень создаёт ощущение объёма: карточка "парит" над фоном.
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(48)
-        shadow.setOffset(0, 14)
-        shadow.setColor(QColor(0, 0, 0, 150))
-        self.setGraphicsEffect(shadow)
+        # Тень чёрного цвета с размытием 20px и смещением 0,0: карточка "парит"
+        # над рабочим столом, не смещаясь визуально ни в одну сторону.
+        apply_shadow(self, blur=20, offset=(0, 0), alpha=160)
 
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(22, 18, 22, 20)
@@ -594,6 +643,23 @@ class GlassCard(QFrame):
         label.setWordWrap(True)
         self.body.addWidget(label)
         return label
+
+    def paintEvent(self, event) -> None:
+        # QGraphicsBlurEffect размывает только содержимое самого виджета, а не
+        # рабочий стол за окном, поэтому настоящий blur фона делает DWM (акрил).
+        # Здесь добавляем полупрозрачный градиент-блик: верх карточки светлее,
+        # к середине он растворяется — это и даёт ощущение объёмного стекла.
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(
+            QRectF(self.rect()).adjusted(1, 1, -1, -1), 19, 19
+        )
+        sheen = QLinearGradient(0, 0, 0, self.height())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
+        sheen.setColorAt(0.5, QColor(255, 255, 255, 0))
+        painter.fillPath(path, sheen)
 
 
 class MetricBar(QWidget):
@@ -778,6 +844,60 @@ class IconButton(QAbstractButton):
                 QPointF(body.left() + w * 0.43, cy + h * 0.14),
                 QPointF(body.right() - w * 0.16, cy + h * 0.14),
             )
+
+
+class ToggleSwitch(QAbstractButton):
+    """Компактный переключатель-пилюля (автозапуск) с анимацией бегунка."""
+
+    def __init__(self, checked: bool = False, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(42, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._offset = 1.0 if checked else 0.0
+
+        self._anim = QPropertyAnimation(self, b"offset", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        super().setChecked(checked)
+
+    def setChecked(self, checked: bool) -> None:
+        super().setChecked(checked)
+        self._anim.stop()
+        self._anim.setStartValue(self._offset)
+        self._anim.setEndValue(1.0 if checked else 0.0)
+        self._anim.start()
+
+    def _get_offset(self) -> float:
+        return self._offset
+
+    def _set_offset(self, value: float) -> None:
+        self._offset = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    offset = pyqtProperty(float, fget=_get_offset, fset=_set_offset)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.35)
+
+        width, height = self.width(), self.height()
+        radius = height / 2.0
+        track = QColor(52, 211, 153) if self.isChecked() else QColor(255, 255, 255, 34)
+        painter.setPen(QPen(QColor(255, 255, 255, 46), 1))
+        painter.setBrush(track)
+        painter.drawRoundedRect(
+            QRectF(0.5, 0.5, width - 1, height - 1), radius, radius
+        )
+
+        margin = 3.0
+        knob_size = height - margin * 2
+        knob_x = margin + self._offset * (width - margin * 2 - knob_size)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 245))
+        painter.drawEllipse(QRectF(knob_x, margin, knob_size, knob_size))
 
 
 # ---------------------------------------------------------------------------
@@ -1098,6 +1218,81 @@ def open_terminal() -> None:
         _spawn(["x-terminal-emulator"])
 
 
+# ---------------------------------------------------------------------------
+# Автозапуск в Windows (реестр HKCU\...\Run)
+# ---------------------------------------------------------------------------
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_REG_VALUE_NAME = "LiquidGlassWidget"
+
+
+def _startup_command() -> str:
+    """Команда, которую Windows выполнит при входе пользователя.
+
+    Для собранного .exe достаточно пути к нему. Для запуска из исходников
+    используем pythonw.exe — он не открывает консольное окно.
+    """
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+
+    interpreter = sys.executable
+    pythonw = os.path.join(os.path.dirname(interpreter), "pythonw.exe")
+    if os.path.exists(pythonw):
+        interpreter = pythonw
+    return f'"{interpreter}" "{os.path.abspath(__file__)}"'
+
+
+def is_startup_enabled() -> bool:
+    """Проверяет, есть ли приложение в автозапуске текущего пользователя."""
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, _REG_VALUE_NAME)
+    except OSError:
+        return False
+    return bool(value)
+
+
+def add_to_startup() -> bool:
+    """Добавляет приложение в HKEY_CURRENT_USER\\...\\Run. True при успехе."""
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(
+                key, _REG_VALUE_NAME, 0, winreg.REG_SZ, _startup_command()
+            )
+    except OSError as error:
+        print(f"[autostart] не удалось включить автозапуск: {error}")
+        return False
+    return True
+
+
+def remove_from_startup() -> bool:
+    """Удаляет запись автозапуска. True, если записи больше нет."""
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.DeleteValue(key, _REG_VALUE_NAME)
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        print(f"[autostart] не удалось отключить автозапуск: {error}")
+        return False
+    return True
+
+
+def set_startup_enabled(enabled: bool) -> bool:
+    """Включает или выключает автозапуск и возвращает фактический результат."""
+    return add_to_startup() if enabled else remove_from_startup()
+
+
 class LauncherWidget(GlassCard):
     """Панель быстрого запуска: ряд круглых кнопок."""
 
@@ -1143,8 +1338,30 @@ class TitleBar(QWidget):
 
         title = QLabel("LIQUID GLASS")
         title.setObjectName("appTitle")
+        # Окно прозрачное: тень под текстом сохраняет читаемость на светлых обоях.
+        apply_shadow(title, blur=8, alpha=170)
         layout.addWidget(title)
         layout.addStretch(1)
+
+        # Переключатель автозапуска: состояние читаем прямо из реестра.
+        self.startup_label = QLabel("Автозапуск")
+        self.startup_label.setObjectName("startupLabel")
+        apply_shadow(self.startup_label, blur=8, alpha=170)
+        self.startup_toggle = ToggleSwitch(is_startup_enabled())
+        apply_shadow(self.startup_toggle, blur=8, alpha=120)
+        self.startup_toggle.setAccessibleName("Автозапуск")
+        if winreg is None:
+            self.startup_toggle.setEnabled(False)
+            self.startup_label.setEnabled(False)
+            self.startup_toggle.setToolTip("Автозапуск доступен только в Windows")
+        else:
+            self.startup_toggle.setToolTip(
+                "Запускать дашборд при входе в Windows (HKCU\\...\\Run)"
+            )
+            self.startup_toggle.toggled.connect(self._on_startup_toggled)
+        layout.addWidget(self.startup_label)
+        layout.addWidget(self.startup_toggle)
+        layout.addSpacing(6)
 
         minimize = QPushButton("—")
         minimize.setObjectName("windowButton")
@@ -1161,6 +1378,15 @@ class TitleBar(QWidget):
         close.setToolTip("Закрыть")
         close.clicked.connect(self._window.close)
         layout.addWidget(close)
+
+    def _on_startup_toggled(self, enabled: bool) -> None:
+        """Пишет/удаляет запись в реестре и откатывает переключатель при ошибке."""
+        if set_startup_enabled(enabled):
+            return
+        self.startup_toggle.blockSignals(True)
+        self.startup_toggle.setChecked(not enabled)
+        self.startup_toggle.blockSignals(False)
+        self.startup_toggle.setToolTip("Не удалось изменить автозапуск")
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1199,7 +1425,6 @@ class MainDashboard(QWidget):
         self.setMinimumSize(1120, 780)
 
         self._blur_applied = False
-        self._native_blur = False
         self._mask_size = None
 
         root = QVBoxLayout(self)
@@ -1236,7 +1461,7 @@ class MainDashboard(QWidget):
         if not self._blur_applied:
             self._blur_applied = True
             # Вызывается после создания нативного окна (winId уже существует).
-            self._native_blur = enable_native_blur(self)
+            enable_native_blur(self)
             self.update()
 
     def resizeEvent(self, event) -> None:
@@ -1248,25 +1473,9 @@ class MainDashboard(QWidget):
             _apply_round_mask(self, int(radius))
 
     def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = QPainterPath()
-        path.addRoundedRect(
-            QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 24, 24
-        )
-        gradient = QLinearGradient(0, 0, self.width(), self.height())
-        if self._native_blur:
-            # Поверх акрила — лишь лёгкая тёмная вуаль: размытие остаётся видимым,
-            # но текст читается даже если композитор отключён.
-            gradient.setColorAt(0.0, QColor(22, 23, 28, 60))
-            gradient.setColorAt(1.0, QColor(12, 13, 17, 85))
-        else:
-            # Запасной вариант без системного размытия: плотный градиент стекла.
-            gradient.setColorAt(0.0, QColor(40, 42, 50, 235))
-            gradient.setColorAt(1.0, QColor(16, 17, 22, 245))
-        painter.fillPath(path, gradient)
-        painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
-        painter.drawPath(path)
+        # Главное окно полностью прозрачное: фон не заливается цветом.
+        # Размытие рабочего стола делает DWM (акрил), а "стекло" рисуют карточки.
+        return
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -1280,9 +1489,34 @@ class MainDashboard(QWidget):
 
 
 def main() -> int:
+    # Автозапуск можно включить/выключить без открытия окна — удобно для
+    # установщика, ярлыка или скрипта первоначальной настройки.
+    if "--install-autostart" in sys.argv:
+        ok = add_to_startup()
+        print("Автозапуск включён." if ok else "Не удалось включить автозапуск.")
+        return 0 if ok else 1
+    if "--remove-autostart" in sys.argv:
+        ok = remove_from_startup()
+        print("Автозапуск отключён." if ok else "Не удалось отключить автозапуск.")
+        return 0 if ok else 1
+
     app = QApplication(sys.argv)
     app.setApplicationName("Liquid Glass Dashboard")
     app.setStyle("Fusion")
+
+    # Иконка лежит в assets/; внутри .exe PyInstaller распаковывает её
+    # в sys._MEIPASS, поэтому путь строится через resource_path().
+    icon_path = resource_path("assets/app.ico")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+
+    if sys.platform == "win32":
+        # Свой AppUserModelID — иначе Windows может показать иконку Python
+        # вместо иконки приложения на панели задач.
+        with contextlib.suppress(Exception):
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "LiquidGlassWidget"
+            )
 
     font = QFont()
     font.setFamilies(["Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"])
