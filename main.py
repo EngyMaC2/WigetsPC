@@ -95,6 +95,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMainWindow,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -184,7 +185,7 @@ QLabel#resultValue {
    иначе статичный цвет перекрывал бы плавную hover-анимацию. */
 
 /* Мини-меню настроек рисует фон само (см. SettingsPopup.paintEvent):
-   у прозрачного popup-окна QSS-фон не всегда попадает в отрисовку. */
+   это дочерний overlay, а не отдельное popup-окно. */
 
 QLabel#settingsTitle {
     color: rgba(255, 255, 255, 0.45);
@@ -475,8 +476,9 @@ def _apply_acrylic(window: QWidget, hwnd: int) -> bool:
     user32.SetWindowCompositionAttribute.restype = ctypes.c_int
 
     # GradientColor задаётся в формате ABGR (0xAABBGGRR):
-    # alpha 0xC7 (~78%) и тёмно-серый тон 0x1E1E1E дают эффект матового стекла.
-    policy = _AccentPolicy(4, 2, 0xC71E1E1E, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
+    # alpha 0x40 (~25%) и тёмный тон 0x141414 дают лёгкое матовое затемнение,
+    # но не превращают всё окно в чёрный прямоугольник.
+    policy = _AccentPolicy(4, 2, 0x40141414, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
     data = _WindowCompositionAttributeData(
         19,  # WCA_ACCENT_POLICY
         ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p),
@@ -691,11 +693,11 @@ class GlassCard(QFrame):
 
     Фон и рамка рисуются вручную: QSS не умеет анимировать rgba. Свойство
     hoverProgress (0..1) за 200 мс одновременно меняет цвет карточки с
-    rgba(25,25,25,0.65) на rgba(40,40,40,0.8) и размытие тени с 20 до 36 px.
+    rgba(30,30,30,0.7) на rgba(50,50,50,0.8) и размытие тени с 30 до 44 px.
     """
 
-    BASE_COLOR = QColor(25, 25, 25, 166)  # rgba(25, 25, 25, 0.65)
-    HOVER_COLOR = QColor(40, 40, 40, 204)  # rgba(40, 40, 40, 0.8)
+    BASE_COLOR = QColor(30, 30, 30, 178)  # rgba(30, 30, 30, 0.7)
+    HOVER_COLOR = QColor(50, 50, 50, 204)  # rgba(50, 50, 50, 0.8)
     BASE_BORDER = QColor(255, 255, 255, 26)  # rgba(255, 255, 255, 0.1)
     HOVER_BORDER = QColor(255, 255, 255, 41)  # rgba(255, 255, 255, 0.16)
 
@@ -704,16 +706,16 @@ class GlassCard(QFrame):
         self.setObjectName("card")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._radius = 20
-        self._shadow_base = 20.0
+        self._shadow_base = 30.0
         self._hover = 0.0
         self._hover_target = 0.0
 
-        # Тень чёрного цвета с размытием 20px и смещением 0,0: карточка "парит"
+        # Чёрная тень с размытием 30px и смещением 0,0: карточка "парит"
         # над рабочим столом, не смещаясь визуально ни в одну сторону.
         self._shadow = QGraphicsDropShadowEffect(self)
         self._shadow.setBlurRadius(self._shadow_base)
         self._shadow.setOffset(0, 0)
-        self._shadow.setColor(QColor(0, 0, 0, 160))
+        self._shadow.setColor(QColor(0, 0, 0, 180))
         self.setGraphicsEffect(self._shadow)
 
         self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
@@ -782,8 +784,8 @@ class GlassCard(QFrame):
 
     def _set_hover(self, value: float) -> None:
         self._hover = max(0.0, min(1.0, float(value)))
-        self._shadow.setBlurRadius(self._shadow_base + 16.0 * self._hover)
-        self._shadow.setColor(QColor(0, 0, 0, round(160 + 30 * self._hover)))
+        self._shadow.setBlurRadius(self._shadow_base + 14.0 * self._hover)
+        self._shadow.setColor(QColor(0, 0, 0, round(180 + 30 * self._hover)))
         self.update()
 
     hoverProgress = pyqtProperty(float, fget=_get_hover, fset=_set_hover)
@@ -791,8 +793,8 @@ class GlassCard(QFrame):
     def apply_scale(self, scale: float) -> None:
         """Масштабирует отступы, радиус и тень карточки под размер окна."""
         self._radius = max(10, round(20 * scale))
-        self._shadow_base = max(12.0, 20.0 * scale)
-        self._shadow.setBlurRadius(self._shadow_base + 16.0 * self._hover)
+        self._shadow_base = max(18.0, 30.0 * scale)
+        self._shadow.setBlurRadius(self._shadow_base + 14.0 * self._hover)
         self.body.setContentsMargins(
             max(8, round(22 * scale)),
             max(8, round(18 * scale)),
@@ -1041,7 +1043,7 @@ class IconButton(QAbstractButton):
 
 
 class HeaderButton(QAbstractButton):
-    """Кнопка шапки с векторной иконкой: шестерёнка, «свернуть», «закрыть»."""
+    """Кнопка шапки с векторной иконкой: шестерёнка или «закрыть»."""
 
     def __init__(self, kind: str, tooltip: str, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1114,9 +1116,6 @@ class HeaderButton(QAbstractButton):
             painter.drawLine(
                 QPointF(cx - delta, cy + delta), QPointF(cx + delta, cy - delta)
             )
-        elif self._kind == "minimize":
-            delta = size * 0.22
-            painter.drawLine(QPointF(cx - delta, cy), QPointF(cx + delta, cy))
         elif self._kind == "gear":
             # Шестерёнка: 8 зубцов, внешнее кольцо и отверстие в центре.
             inner = size * 0.24
@@ -1336,16 +1335,15 @@ class SettingsPopup(QFrame):
     on_top_changed = pyqtSignal(bool)
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(
-            parent,
-            Qt.WindowType.Popup
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint,
-        )
+        # Дочерний overlay: не отдельное top-level окно, поэтому не забирает
+        # фокус у главного окна и не конфликтует с activateWindow() в event().
+        super().__init__(parent)
         self.setObjectName("settingsPopup")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setAutoFillBackground(False)
         self.setFixedWidth(240)
+        apply_shadow(self, blur=24, alpha=190)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
@@ -1376,8 +1374,8 @@ class SettingsPopup(QFrame):
         self.adjustSize()
 
     def paintEvent(self, event) -> None:
-        # Фон popup рисуем вручную: у top-level окна с WA_TranslucentBackground
-        # QSS-фон может не отрисоваться, а нам нужны скруглённые углы.
+        # Фон меню рисуем вручную: QSS-фон у полупрозрачного overlay может не
+        # отрисоваться, а нам нужны скруглённые углы и тень.
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -1896,15 +1894,11 @@ class TitleBar(QWidget):
         layout.addWidget(title)
         layout.addStretch(1)
 
-        # Кнопки шапки: настройки, свернуть, закрыть. Иконки векторные,
-        # поэтому не зависят от шрифтов и одинаково выглядят на любой Windows.
+        # Кнопки шапки: настройки и закрыть. Иконки векторные, поэтому не
+        # зависят от шрифтов и одинаково выглядят на любой Windows.
         self.settings_button = HeaderButton("gear", "Настройки")
         self.settings_button.clicked.connect(self._window.show_settings)
         layout.addWidget(self.settings_button)
-
-        self.minimize_button = HeaderButton("minimize", "Свернуть")
-        self.minimize_button.clicked.connect(self._window.showMinimized)
-        layout.addWidget(self.minimize_button)
 
         self.close_button = HeaderButton("close", "Закрыть")
         self.close_button.clicked.connect(self._window.close)
@@ -1922,7 +1916,6 @@ class TitleBar(QWidget):
         self._layout.setSpacing(max(2, round(6 * scale)))
         for button in (
             self.settings_button,
-            self.minimize_button,
             self.close_button,
         ):
             button.apply_scale(scale)
@@ -1952,18 +1945,28 @@ class TitleBar(QWidget):
         super().mouseReleaseEvent(event)
 
 
-class MainDashboard(QWidget):
+class MainDashboard(QMainWindow):
     """Главное окно: адаптивная сетка карточек и общий масштаб интерфейса."""
 
     def __init__(self):
         super().__init__()
         self.setObjectName("dashboard")
         self.setWindowTitle("Liquid Glass Dashboard")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        # Локальный стиль окна: фон полностью прозрачный, карточки рисуют себя
-        # сами. Селектор по objectName не задевает дочерние виджеты.
-        self.setStyleSheet("#dashboard { background: transparent; }")
+        # Tool + StaysOnTop: окно не попадает в панель задач и всегда сверху;
+        # Frameless убирает системную рамку. Сворачивание откатывает changeEvent.
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        # Прозрачность на всех уровнях: само окно, central widget и layout.
+        self.setStyleSheet(
+            "QMainWindow { background: transparent; } "
+            "QWidget { background: transparent; }"
+        )
         # Минимум небольшой: при нехватке места появляется прокрутка, а не обрезка.
         self.setMinimumSize(520, 420)
 
@@ -1973,9 +1976,20 @@ class MainDashboard(QWidget):
         self._mode = "wide"
         self._scale = 1.0
 
-        self._root = QVBoxLayout(self)
-        self._root.setContentsMargins(28, 0, 28, 28)
-        self._root.setSpacing(18)
+        # QMainWindow без central widget на Windows может заливать фон чёрным.
+        self.central_widget = QWidget(self)
+        self.central_widget.setObjectName("centralWidget")
+        self.central_widget.setAttribute(
+            Qt.WidgetAttribute.WA_TranslucentBackground, True
+        )
+        self.central_widget.setAutoFillBackground(False)
+        self.central_widget.setStyleSheet("background: transparent;")
+        self.setCentralWidget(self.central_widget)
+
+        self.main_layout = QVBoxLayout(self.central_widget)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+        self._root = self.main_layout
 
         self.title_bar = TitleBar(self)
         self._root.addWidget(self.title_bar)
@@ -1997,7 +2011,7 @@ class MainDashboard(QWidget):
         self._content.setAutoFillBackground(False)
 
         self._grid = QGridLayout(self._content)
-        self._grid.setContentsMargins(10, 10, 10, 10)
+        self._grid.setContentsMargins(20, 8, 20, 20)
         self._grid.setSpacing(20)
 
         self.clock = ClockWidget()
@@ -2010,8 +2024,11 @@ class MainDashboard(QWidget):
         self._root.addWidget(self._scroll, 1)
         self._build_grid("wide")
 
-        # Мини-меню настроек: автозапуск и «поверх всех окон».
-        self.settings_popup = SettingsPopup(self)
+        # Мини-меню настроек: автозапуск и «поверх всех окон». Это дочерний
+        # overlay, а не отдельное окно, иначе activateWindow() в event()
+        # мгновенно отбирал бы у него фокус.
+        self.settings_popup = SettingsPopup(self.central_widget)
+        self.settings_popup.hide()
         self.settings_popup.startup_changed.connect(self._on_startup_checked)
         self.settings_popup.on_top_changed.connect(self._on_on_top_checked)
 
@@ -2095,15 +2112,15 @@ class MainDashboard(QWidget):
         self.clock.set_time_font(clock_px)
 
     def _apply_widget_scale(self, scale: float) -> None:
-        self._root.setContentsMargins(
-            max(10, round(28 * scale)),
-            0,
-            max(10, round(28 * scale)),
-            max(10, round(28 * scale)),
-        )
-        self._root.setSpacing(max(6, round(18 * scale)))
+        # Внешний layout строго без отступов: прозрачность не должна упираться
+        # в цветную полосу по краям окна.
+        self._root.setContentsMargins(0, 0, 0, 0)
+        self._root.setSpacing(0)
         self._grid.setContentsMargins(
-            *([max(4, round(10 * scale))] * 4)
+            max(8, round(20 * scale)),
+            max(4, round(8 * scale)),
+            max(8, round(20 * scale)),
+            max(8, round(20 * scale)),
         )
         self._grid.setSpacing(max(8, round(20 * scale)))
         self.title_bar.apply_scale(scale)
@@ -2130,22 +2147,55 @@ class MainDashboard(QWidget):
         self._apply_responsive()
 
     def show_settings(self) -> None:
-        """Показывает мини-меню под шестерёнкой, не трогая главное окно."""
+        """Показывает/скрывает меню под шестерёнкой как дочерний overlay."""
         popup = self.settings_popup
+        if popup.isVisible():
+            self.hide_settings()
+            return
+
         on_top = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         popup.refresh(is_startup_enabled(), on_top)
+        popup.adjustSize()
 
         gear = self.title_bar.settings_button
-        anchor = gear.mapToGlobal(QPoint(gear.width(), gear.height() + 8))
+        # Позиция считается внутри central_widget: popup — его дочерний виджет.
+        anchor = gear.mapTo(
+            self.central_widget, QPoint(gear.width(), gear.height() + 8)
+        )
         x = anchor.x() - popup.width()
         y = anchor.y()
-        screen = self.screen()
-        if screen is not None:
-            area = screen.availableGeometry()
-            x = max(area.left() + 8, min(x, area.right() - popup.width() - 8))
-            y = max(area.top() + 8, min(y, area.bottom() - popup.height() - 8))
+        area = self.central_widget.rect()
+        x = max(8, min(x, area.right() - popup.width() - 8))
+        y = max(8, min(y, area.bottom() - popup.height() - 8))
         popup.move(x, y)
         popup.show()
+        popup.raise_()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def hide_settings(self) -> None:
+        self.settings_popup.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        """Закрывает меню кликом мимо него; шестерёнка закрывает его сама."""
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and self.settings_popup.isVisible()
+            and hasattr(event, "globalPosition")
+        ):
+            point = event.globalPosition().toPoint()
+            popup = self.settings_popup
+            in_popup = popup.rect().contains(popup.mapFromGlobal(point))
+            gear = self.title_bar.settings_button
+            in_gear = gear.rect().contains(gear.mapFromGlobal(point))
+            if not in_popup and not in_gear:
+                self.hide_settings()
+        return super().eventFilter(obj, event)
 
     def _on_startup_checked(self, enabled: bool) -> None:
         """Пишет/удаляет запись в реестре; при ошибке возвращает галочку."""
@@ -2161,6 +2211,7 @@ class MainDashboard(QWidget):
         current = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         if current == enabled:
             return
+        self.hide_settings()
         geometry = self.geometry()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
         # Смена флагов пересоздаёт нативное окно: сбрасываем кэш акрила/маски.
@@ -2171,17 +2222,37 @@ class MainDashboard(QWidget):
         self.setGeometry(geometry)
         self.raise_()
 
-    def event(self, event) -> bool:
-        # Клик по другому окну или рабочему столу присылает WindowDeactivate.
-        # Намеренно игнорируем: дашборд не скрывается и не закрывается
-        # при потере фокуса и при клике по прозрачным областям.
+    def changeEvent(self, event):
+        # Запрещаем сворачивание: состояние Minimized не применяется.
+        if event.type() == QEvent.Type.WindowStateChange:  # noqa: SIM102 — структура из ТЗ
+            if self.windowState() & Qt.WindowState.WindowMinimized:
+                event.ignore()
+                # event.ignore() сам по себе не откатывает уже применённое
+                # состояние, поэтому принудительно возвращаем Normal.
+                self.setWindowState(
+                    self.windowState() & ~Qt.WindowState.WindowMinimized
+                )
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+                return
+        super().changeEvent(event)
+
+    def event(self, event):
+        # Клик по рабочему столу/другому окну присылает WindowDeactivate.
+        # Возвращаем окно наверх и фокус, чтобы оно не исчезало и не терялось.
         if event.type() == QEvent.Type.WindowDeactivate:
-            event.ignore()
+            self.raise_()
+            self.activateWindow()
             return True
         return super().event(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        # Меню позиционируется относительно шестерёнки: при resize прячем,
+        # чтобы оно не оказалось в случайном месте.
+        if hasattr(self, "settings_popup") and self.settings_popup.isVisible():
+            self.hide_settings()
         # На Windows 10 окно скруглено маской — её нужно пересчитать под новый размер.
         radius = self.property("_roundMaskRadius")
         if radius and self._mask_size != self.size():
@@ -2202,7 +2273,7 @@ class MainDashboard(QWidget):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
-        self.settings_popup.hide()
+        self.hide_settings()
         self.temperature.stop()
         super().closeEvent(event)
 

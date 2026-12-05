@@ -28,7 +28,9 @@ QT_QPA_PLATFORM=offscreen python main.py  # headless smoke test
 Headless rendering checks: create `MainDashboard`, `show()`, process events,
 then `widget.grab().save("/tmp/dashboard.png")`. The window background is fully
 transparent (corner alpha = 0), so composite the grab over a synthetic wallpaper
-before judging contrast.
+before judging contrast. Check the corner **after** the settings overlay is
+constructed: a child overlay that is not explicitly hidden shows at (0,0) and
+paints a dark square in the corner.
 
 ## Build
 
@@ -50,20 +52,29 @@ checkbox is disabled and all functions return `False`.
 ## Notes
 
 - Windows-only features are guarded: `enable_native_blur()` (acrylic via
-  `SetWindowCompositionAttribute`; Windows 11 Mica/Acrylic backdrop via
-  `DwmSetWindowAttribute`; DWM rounded corners on Win11, window mask on Win10)
-  and WMI temperature readers.
+  `SetWindowCompositionAttribute` with ~25% dark tint; Windows 11 Mica/Acrylic
+  backdrop via `DwmSetWindowAttribute`; DWM rounded corners on Win11, window
+  mask on Win10) and WMI temperature readers.
+- `MainDashboard` is a `QMainWindow` with `FramelessWindowHint |
+  WindowStaysOnTopHint | Tool`, `WA_TranslucentBackground`,
+  `WA_NoSystemBackground`, an explicit transparent `central_widget`, and
+  `main_layout` margins 0. `QMainWindow` without a central widget or without
+  the transparent stylesheet can paint a black rectangle on Windows.
 - `GlassCard` paints its own background/border (QSS cannot animate rgba) and
-  animates `hoverProgress` for 200 ms: card color 25,25,25,0.65 → 40,40,40,0.8
-  and shadow blur 20 → 36. Enter/Leave of child widgets are filtered so hover
+  animates `hoverProgress` for 200 ms: card color 30,30,30,0.6 → 50,50,50,0.8
+  and shadow blur 30 → 44. Enter/Leave of child widgets are filtered so hover
   does not flicker. Do not add a `QFrame#card` background rule to `APP_QSS`.
-- `SettingsPopup` paints its own rounded background: QSS backgrounds on a
-  top-level `WA_TranslucentBackground` popup do not reliably render.
-- `WindowDeactivate` is ignored in `MainDashboard.event()` on purpose; the
-  dashboard must stay open when it loses focus or the user clicks transparent
-  space.
-- `set_always_on_top()` toggles `WindowStaysOnTopHint` and resets
-  `_blur_applied`/`_blur_hwnd`, because Qt recreates the native window.
+- `SettingsPopup` is a **child overlay** of `central_widget`, not a top-level
+  popup: `activateWindow()` in `event()` would steal focus from a separate
+  window. It paints its own rounded background, is explicitly hidden after
+  construction, and is closed by the app-level mouse-press filter.
+- `changeEvent()` rolls back `WindowMinimized` (the exact `event.ignore()`
+  snippet alone does not revert Qt state); `event()` handles
+  `WindowDeactivate` with `raise_()` + `activateWindow()`. Use PyQt6 enum
+  paths (`QEvent.Type.WindowDeactivate`, `Qt.WindowState.WindowMinimized`),
+  not PyQt5 aliases.
+- `set_always_on_top()` toggles `WindowStaysOnTopHint`, hides the menu, and
+  resets `_blur_applied`/`_blur_hwnd`, because Qt recreates the native window.
 - Launcher has four buttons; `IconButton` animates a blue glow
   (`QGraphicsDropShadowEffect`) on hover. `AnimatedButton` draws its own
   background and animates press/hover.
@@ -85,6 +96,6 @@ checkbox is disabled and all functions return `False`.
 - Stretch factors are equal per row/column (`setRowStretch` / `setColumnStretch`,
   the QGridLayout equivalent of `setStretchFactor`) and are reset on rebuild.
 - Keep UI updates on QTimer; never block the GUI thread with WMI or sleeps.
-- Style values are fixed by the spec: card `rgba(25, 25, 25, 0.65)` (hover
-  `rgba(40, 40, 40, 0.8)`), border `rgba(255,255,255,0.1)`, radius 20 px,
-  shadow blur 20 px (hover 36 px), offset 0,0.
+- Style values are fixed by the spec: card `rgba(30, 30, 30, 0.7)` (hover
+  `rgba(50, 50, 50, 0.8)`), border `rgba(255,255,255,0.1)`, radius 20 px,
+  black shadow blur 30 px (hover 44 px), offset 0,0.
