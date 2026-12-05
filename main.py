@@ -1183,7 +1183,7 @@ class TemperatureWorker(QThread):
 
     def stop(self) -> None:
         self._stop = True
-        self.wait(1500)
+        self.wait(3000)
 
     def run(self) -> None:
         com = _co_initialize()

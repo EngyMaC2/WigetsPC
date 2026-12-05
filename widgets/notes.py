@@ -28,6 +28,14 @@ class _SpeechWorker(QThread):
     failed = pyqtSignal(str)
     status = pyqtSignal(str)
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancelled = False
+
+    def stop(self) -> None:
+        self._cancelled = True
+        self.requestInterruption()
+
     def run(self) -> None:
         try:
             import pyaudio  # проверяем, что есть доступ к микрофону
@@ -68,14 +76,18 @@ class _SpeechWorker(QThread):
                 self.failed.emit(f"Зависимости установлены, но микрофон недоступен: {exc}")
                 return
 
+        if self._cancelled:
+            return
         try:
             recognizer = sr.Recognizer()
             with sr.Microphone() as source:
                 audio = recognizer.listen(source, timeout=6, phrase_time_limit=20)
             text = recognizer.recognize_google(audio, language="ru-RU")
-            self.recognized.emit(text)
+            if not self._cancelled:
+                self.recognized.emit(text)
         except Exception as exc:  # noqa: BLE001 — микрофон/сеть могут быть недоступны
-            self.failed.emit(str(exc))
+            if not self._cancelled:
+                self.failed.emit(str(exc))
 
 
 class NotesWidget(GlassCard):
@@ -165,8 +177,8 @@ class NotesWidget(GlassCard):
         """Не даём QThread остаться живым при закрытии виджета."""
         worker = self._worker
         if worker is not None and worker.isRunning():
-            worker.requestInterruption()
-            worker.wait(3000)
+            worker.stop()
+            worker.wait(5000)
         self._worker = None
 
     def _note_text(self) -> str:
