@@ -14,6 +14,7 @@
     * меню настроек под шестерёнкой: автозапуск HKCU\\...\\Run и «поверх всех
       окон» (WindowStaysOnTopHint);
     * потеря фокуса и клик по прозрачной области не закрывают окно;
+    * окно растягивается за края и углы (WM_NCHITTEST + QSizeGrip);
     * сборка в один .exe через PyInstaller (см. build.bat), ресурсы ищутся
       с учётом sys._MEIPASS.
 
@@ -98,6 +99,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizeGrip,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -2032,6 +2034,16 @@ class MainDashboard(QMainWindow):
         self.settings_popup.startup_changed.connect(self._on_startup_checked)
         self.settings_popup.on_top_changed.connect(self._on_on_top_checked)
 
+        # Видимый (но прозрачный) захват в правом нижнем углу. На Windows
+        # основные края обрабатывает nativeEvent(WM_NCHITTEST), а QSizeGrip
+        # остаётся страховкой и работает на других платформах.
+        self._size_grip = QSizeGrip(self.central_widget)
+        self._size_grip.setObjectName("sizeGrip")
+        self._size_grip.setFixedSize(18, 18)
+        self._size_grip.setStyleSheet("background: transparent;")
+        self._size_grip.setToolTip("Потяните, чтобы изменить размер")
+        self._size_grip.raise_()
+
         # resizeEvent приходит на каждый пиксель — пересчитываем адаптив с задержкой.
         self._layout_timer = QTimer(self)
         self._layout_timer.setSingleShot(True)
@@ -2247,8 +2259,74 @@ class MainDashboard(QMainWindow):
             return True
         return super().event(event)
 
+    def nativeEvent(self, eventType, message):
+        """Разрешает растягивание безрамочного окна за края и углы на Windows.
+
+        У FramelessWindowHint нет системной рамки, поэтому Qt не получает
+        стандартные зоны resize. Возвращаем DefWindowProc коды HTLEFT/HTRIGHT/
+        HTTOP/HTBOTTOM и их комбинации для полосы 8 px по периметру.
+        """
+        if sys.platform == "win32" and bytes(eventType) in (
+            b"windows_generic_MSG",
+            b"windows_dispatcher_MSG",
+        ):
+            try:
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+            except (ImportError, TypeError, ValueError):
+                return super().nativeEvent(eventType, message)
+
+            if msg.message == 0x0084:  # WM_NCHITTEST
+                lparam = int(msg.lParam)
+                x = ctypes.c_short(lparam & 0xFFFF).value
+                y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+
+                rect = wintypes.RECT()
+                try:
+                    user32 = ctypes.windll.user32
+                    if not user32.GetWindowRect(
+                        wintypes.HWND(int(self.winId())), ctypes.byref(rect)
+                    ):
+                        return super().nativeEvent(eventType, message)
+                except (AttributeError, OSError):
+                    return super().nativeEvent(eventType, message)
+
+                # WM_NCHITTEST приходит в физических пикселях, а Qt geometry —
+                # в логических, поэтому границу масштабируем под DPI.
+                border = max(6, round(8 * self.devicePixelRatioF()))
+                on_left = x < rect.left + border
+                on_right = x >= rect.right - border
+                on_top = y < rect.top + border
+                on_bottom = y >= rect.bottom - border
+
+                if on_top and on_left:
+                    return True, 13  # HTTOPLEFT
+                if on_top and on_right:
+                    return True, 14  # HTTOPRIGHT
+                if on_bottom and on_left:
+                    return True, 16  # HTBOTTOMLEFT
+                if on_bottom and on_right:
+                    return True, 17  # HTBOTTOMRIGHT
+                if on_left:
+                    return True, 10  # HTLEFT
+                if on_right:
+                    return True, 11  # HTRIGHT
+                if on_top:
+                    return True, 12  # HTTOP
+                if on_bottom:
+                    return True, 15  # HTBOTTOM
+
+        return super().nativeEvent(eventType, message)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "_size_grip"):
+            self._size_grip.move(
+                self.central_widget.width() - self._size_grip.width(),
+                self.central_widget.height() - self._size_grip.height(),
+            )
+            self._size_grip.raise_()
         # Меню позиционируется относительно шестерёнки: при resize прячем,
         # чтобы оно не оказалось в случайном месте.
         if hasattr(self, "settings_popup") and self.settings_popup.isVisible():

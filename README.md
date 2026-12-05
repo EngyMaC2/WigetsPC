@@ -33,6 +33,9 @@ python main.py
 ## Управление
 
 - Перетаскивание окна — за верхнюю панель (ЛКМ).
+- Изменение размера — за любой край или угол окна; в правом нижнем углу есть
+  прозрачный `QSizeGrip` как запасной вариант. На Windows края обрабатывает
+  `nativeEvent(WM_NCHITTEST)`, поэтому курсор меняется на resize-стрелки.
 - `×` — закрыть (при наведении краснеет), `Esc` — закрыть.
 - `Enter` в поле калькулятора запускает расчёт; кнопка «Рассчитать» имеет
   анимацию нажатия.
@@ -69,7 +72,10 @@ python main.py
 ## Стекло и прозрачность
 
 - Окно — `QMainWindow` с флагами `FramelessWindowHint | WindowStaysOnTopHint |
-  Tool`, `WA_TranslucentBackground` и `WA_NoSystemBackground`.
+  Tool`, `WA_TranslucentBackground` и `WA_NoSystemBackground`. Края и углы
+  растягиваются: на Windows `nativeEvent(WM_NCHITTEST)` возвращает HTLEFT/
+  HTRIGHT/HTTOP/HTBOTTOM и угловые коды, а `QSizeGrip` в правом нижнем углу
+  служит запасным вариантом.
 - Стиль окна: `QMainWindow { background: transparent; }` и
   `QWidget { background: transparent; }`. Создан `central_widget` с
   `WA_TranslucentBackground` и `background: transparent;`; `main_layout` имеет
