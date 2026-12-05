@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 
 REM ============================================================
-REM  Сборка LiquidGlassWidget.exe (PyInstaller, один файл)
+REM  Сборка LiquidWidgets.exe (PyInstaller, один файл)
 REM  Требуется Python 3.10+ и доступ в интернет для зависимостей.
 REM ============================================================
 
@@ -20,7 +20,7 @@ pyinstaller ^
   --clean ^
   --noconsole ^
   --onefile ^
-  --name="LiquidGlassWidget" ^
+  --name="LiquidWidgets" ^
   --icon "assets\app.ico" ^
   --add-data "assets;assets" ^
   --hidden-import wmi ^
@@ -35,7 +35,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Готово: dist\LiquidGlassWidget.exe
-echo Автозапуск: dist\LiquidGlassWidget.exe --install-autostart
-echo Отключить:  dist\LiquidGlassWidget.exe --remove-autostart
+echo Готово: dist\LiquidWidgets.exe
+echo Автозапуск: dist\LiquidWidgets.exe --install-autostart
+echo Отключить:  dist\LiquidWidgets.exe --remove-autostart
 endlocal

@@ -2,15 +2,18 @@
 """Liquid Glass Dashboard — единый дашборд для Windows на PyQt6.
 
 Стиль "Liquid Glass": безрамочное окно с прозрачным фоном, системное размытие
-(acrylic/DWM) и карточки из матового тёмного стекла со скруглёнными углами,
-мягкими тенями и светлой рамкой-бликом.
+(Acrylic/Mica через ctypes/DWM) и карточки из матового тёмного стекла со
+скруглёнными углами, мягкими тенями и светлой рамкой-бликом. Карточки и
+кнопки плавно анимируют наведение, кнопка расчёта — нажатие.
 
 Интерфейс адаптивный: широкая сетка 3×2 перестраивается в вертикальный стек,
 шрифты/отступы/кнопки масштабируются вместе с окном, а при нехватке места
 включается прозрачная прокрутка вместо обрезки карточек.
 
 Дополнительно:
-    * автозапуск через HKEY_CURRENT_USER\\...\\Run (переключатель в шапке);
+    * меню настроек под шестерёнкой: автозапуск HKCU\\...\\Run и «поверх всех
+      окон» (WindowStaysOnTopHint);
+    * потеря фокуса и клик по прозрачной области не закрывают окно;
     * сборка в один .exe через PyInstaller (см. build.bat), ресурсы ищутся
       с учётом sys._MEIPASS.
 
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import math
 import os
 import re
 import shutil
@@ -55,11 +59,13 @@ except ImportError:
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QPoint,
     QPointF,
     QPropertyAnimation,
     QRectF,
     QRegularExpression,
+    QSize,
     Qt,
     QThread,
     QTimer,
@@ -68,6 +74,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QIcon,
     QLinearGradient,
@@ -81,6 +88,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QCheckBox,
     QFrame,
     QGraphicsDropShadowEffect,
     QGridLayout,
@@ -104,8 +112,12 @@ COLOR_GREEN = QColor(52, 211, 153)
 COLOR_YELLOW = QColor(251, 191, 36)
 COLOR_RED = QColor(248, 113, 113)
 
-# Вся стилизация вынесена в QSS: карточки — полупрозрачное тёмное стекло
-# (rgba(25, 25, 25, 0.65)), тонкие границы, крупные радиусы скругления.
+# Имя приложения: значение в реестре автозапуска и AppUserModelID Windows.
+# Сборка: pyinstaller --noconsole --onefile --name="LiquidWidgets" main.py
+APP_NAME = "LiquidWidgets"
+
+# Вся стилизация вынесена в QSS; карточки рисуют стекло сами (GlassCard),
+# потому что их фон и тень анимируются при наведении.
 # Все размеры в px масштабируются функцией scaled_stylesheet() при resize.
 APP_QSS = """
 QLabel {
@@ -168,17 +180,17 @@ QLabel#resultValue {
     font-weight: 600;
 }
 
-/* Карточка из матового стекла: полупрозрачный фон, блик по рамке, радиус 20px */
-QFrame#card {
-    background-color: rgba(25, 25, 25, 0.65);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 20px;
-}
+/* Карточки рисуются в GlassCard.paintEvent: QSS не задаёт им фон,
+   иначе статичный цвет перекрывал бы плавную hover-анимацию. */
 
-QLabel#startupLabel {
+/* Мини-меню настроек рисует фон само (см. SettingsPopup.paintEvent):
+   у прозрачного popup-окна QSS-фон не всегда попадает в отрисовку. */
+
+QLabel#settingsTitle {
     color: rgba(255, 255, 255, 0.45);
-    font-size: 11px;
-    font-weight: 500;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 2px;
 }
 
 QLineEdit {
@@ -193,45 +205,6 @@ QLineEdit {
 QLineEdit:focus {
     border: 1px solid rgba(130, 180, 255, 0.65);
     background-color: rgba(255, 255, 255, 0.09);
-}
-
-QPushButton#primaryButton {
-    background-color: rgba(255, 255, 255, 0.14);
-    border: 1px solid rgba(255, 255, 255, 0.20);
-    border-radius: 12px;
-    color: #FFFFFF;
-    font-size: 14px;
-    font-weight: 600;
-    padding: 10px 16px;
-}
-QPushButton#primaryButton:hover {
-    background-color: rgba(255, 255, 255, 0.20);
-}
-QPushButton#primaryButton:pressed {
-    background-color: rgba(255, 255, 255, 0.10);
-}
-
-QPushButton#windowButton {
-    background: transparent;
-    border: none;
-    border-radius: 12px;
-    color: #C8CFD8;
-    font-size: 15px;
-}
-QPushButton#windowButton:hover {
-    background-color: rgba(255, 255, 255, 0.12);
-    color: #FFFFFF;
-}
-QPushButton#closeButton {
-    background: transparent;
-    border: none;
-    border-radius: 12px;
-    color: #C8CFD8;
-    font-size: 17px;
-}
-QPushButton#closeButton:hover {
-    background-color: #E5484D;
-    color: #FFFFFF;
 }
 
 QToolTip {
@@ -334,6 +307,17 @@ def temp_color(value: float) -> QColor:
     if value <= 80:
         return COLOR_YELLOW
     return COLOR_RED
+
+
+def _mix_color(start: QColor, end: QColor, t: float) -> QColor:
+    """Линейно смешивает два цвета (включая альфу) для плавных анимаций."""
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        round(start.red() + (end.red() - start.red()) * t),
+        round(start.green() + (end.green() - start.green()) * t),
+        round(start.blue() + (end.blue() - start.blue()) * t),
+        round(start.alpha() + (end.alpha() - start.alpha()) * t),
+    )
 
 
 def parse_number(text: str) -> float | None:
@@ -445,7 +429,12 @@ def _windows_build() -> int:
 
 
 def _apply_win11_backdrop(hwnd: int) -> bool:
-    """Windows 11: системный материал окна (acrylic) как запасной вариант."""
+    """Windows 11: системный материал окна — сначала Mica, затем Acrylic.
+
+    Mica (DWMSBT_MAINWINDOW = 2) даёт «живой» фон рабочего стола, Acrylic
+    (DWMSBT_TRANSIENTWINDOW = 3) — более выраженное размытие. На Windows 10
+    атрибут неизвестен, DwmSetWindowAttribute вернёт ошибку.
+    """
     try:
         dwmapi = ctypes.windll.dwmapi
     except (AttributeError, OSError):
@@ -461,13 +450,15 @@ def _apply_win11_backdrop(hwnd: int) -> bool:
     ]
     dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
 
-    # DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_TRANSIENTWINDOW = 3 (акрил).
-    # На Windows 10 такой атрибут неизвестен — DwmSetWindowAttribute вернёт ошибку.
-    backdrop = ctypes.c_int(3)
-    result = dwmapi.DwmSetWindowAttribute(
-        ctypes.c_void_p(hwnd), 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop)
-    )
-    return result == 0
+    # DWMWA_SYSTEMBACKDROP_TYPE = 38.
+    for backdrop_type in (2, 3):
+        backdrop = ctypes.c_int(backdrop_type)
+        result = dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd), 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop)
+        )
+        if result == 0:
+            return True
+    return False
 
 
 def _apply_acrylic(window: QWidget, hwnd: int) -> bool:
@@ -502,10 +493,12 @@ def _apply_acrylic(window: QWidget, hwnd: int) -> bool:
 
 
 def enable_native_blur(window: QWidget) -> bool:
-    """Включает настоящее размытие фона. Возвращает True при успехе.
+    """Включает настоящее размытие фона (Acrylic/Mica). True при успехе.
 
-    Если эффект недоступен (не Windows, старая сборка, отключён композитор),
-    дашборд отрисует собственный градиентный фон — см. MainDashboard.paintEvent.
+    Порядок: акрил через SetWindowCompositionAttribute (работает и на Win10,
+    и на Win11, включая прозрачные окна), затем системный backdrop Windows 11
+    (Mica → Acrylic) через DwmSetWindowAttribute. Если всё недоступно,
+    карточки остаются тёмным полупрозрачным стеклом на прозрачном окне.
     """
     if sys.platform != "win32":
         return False
@@ -694,18 +687,38 @@ class TemperatureWorker(QThread):
 # ---------------------------------------------------------------------------
 
 class GlassCard(QFrame):
-    """Карточка из матового стекла с мягкой тенью и заголовком."""
+    """Карточка из матового стекла с плавным hover-эффектом.
+
+    Фон и рамка рисуются вручную: QSS не умеет анимировать rgba. Свойство
+    hoverProgress (0..1) за 200 мс одновременно меняет цвет карточки с
+    rgba(25,25,25,0.65) на rgba(40,40,40,0.8) и размытие тени с 20 до 36 px.
+    """
+
+    BASE_COLOR = QColor(25, 25, 25, 166)  # rgba(25, 25, 25, 0.65)
+    HOVER_COLOR = QColor(40, 40, 40, 204)  # rgba(40, 40, 40, 0.8)
+    BASE_BORDER = QColor(255, 255, 255, 26)  # rgba(255, 255, 255, 0.1)
+    HOVER_BORDER = QColor(255, 255, 255, 41)  # rgba(255, 255, 255, 0.16)
 
     def __init__(self, title: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("card")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._radius = 20
+        self._shadow_base = 20.0
+        self._hover = 0.0
+        self._hover_target = 0.0
 
         # Тень чёрного цвета с размытием 20px и смещением 0,0: карточка "парит"
         # над рабочим столом, не смещаясь визуально ни в одну сторону.
-        apply_shadow(self, blur=20, offset=(0, 0), alpha=160)
+        self._shadow = QGraphicsDropShadowEffect(self)
+        self._shadow.setBlurRadius(self._shadow_base)
+        self._shadow.setOffset(0, 0)
+        self._shadow.setColor(QColor(0, 0, 0, 160))
+        self.setGraphicsEffect(self._shadow)
+
+        self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setDuration(200)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(22, 18, 22, 20)
@@ -722,9 +735,64 @@ class GlassCard(QFrame):
         self.body.addWidget(label)
         return label
 
+    def _watch_child(self, obj) -> None:
+        if not isinstance(obj, QWidget):
+            return
+        obj.installEventFilter(self)
+        for child in obj.findChildren(QWidget):
+            child.installEventFilter(self)
+
+    def childEvent(self, event) -> None:
+        if event.type() == QEvent.Type.ChildAdded:
+            self._watch_child(event.child())
+        super().childEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.ChildAdded:
+            self._watch_child(event.child())
+        elif event.type() in (QEvent.Type.Enter, QEvent.Type.Leave):
+            # Ждём, пока Qt обновит положение курсора, и проверяем геометрию.
+            QTimer.singleShot(0, self._sync_hover)
+        return super().eventFilter(obj, event)
+
+    def enterEvent(self, event) -> None:
+        self._set_hover_target(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        QTimer.singleShot(0, self._sync_hover)
+        super().leaveEvent(event)
+
+    def _sync_hover(self) -> None:
+        inside = self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+        self._set_hover_target(1.0 if inside else 0.0)
+
+    def _set_hover_target(self, target: float) -> None:
+        target = 1.0 if target else 0.0
+        if target == self._hover_target:
+            return
+        self._hover_target = target
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def _get_hover(self) -> float:
+        return self._hover
+
+    def _set_hover(self, value: float) -> None:
+        self._hover = max(0.0, min(1.0, float(value)))
+        self._shadow.setBlurRadius(self._shadow_base + 16.0 * self._hover)
+        self._shadow.setColor(QColor(0, 0, 0, round(160 + 30 * self._hover)))
+        self.update()
+
+    hoverProgress = pyqtProperty(float, fget=_get_hover, fset=_set_hover)
+
     def apply_scale(self, scale: float) -> None:
-        """Масштабирует внутренние отступы карточки под размер окна."""
+        """Масштабирует отступы, радиус и тень карточки под размер окна."""
         self._radius = max(10, round(20 * scale))
+        self._shadow_base = max(12.0, 20.0 * scale)
+        self._shadow.setBlurRadius(self._shadow_base + 16.0 * self._hover)
         self.body.setContentsMargins(
             max(8, round(22 * scale)),
             max(8, round(18 * scale)),
@@ -736,18 +804,23 @@ class GlassCard(QFrame):
     def paintEvent(self, event) -> None:
         # QGraphicsBlurEffect размывает только содержимое самого виджета, а не
         # рабочий стол за окном, поэтому настоящий blur фона делает DWM (акрил).
-        # Здесь добавляем полупрозрачный градиент-блик: верх карточки светлее,
-        # к середине он растворяется — это и даёт ощущение объёмного стекла.
-        super().paintEvent(event)
+        # Здесь рисуем стекло: фон, рамку и градиент-блик сверху.
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = max(6.0, float(self._radius))
         path = QPainterPath()
-        radius = max(6.0, self._radius - 1.0)
-        path.addRoundedRect(
-            QRectF(self.rect()).adjusted(1, 1, -1, -1), radius, radius
-        )
+        path.addRoundedRect(rect, radius, radius)
+
+        background = _mix_color(self.BASE_COLOR, self.HOVER_COLOR, self._hover)
+        border = _mix_color(self.BASE_BORDER, self.HOVER_BORDER, self._hover)
+        painter.fillPath(path, background)
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
         sheen = QLinearGradient(0, 0, 0, self.height())
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, round(16 + 10 * self._hover)))
         sheen.setColorAt(0.5, QColor(255, 255, 255, 0))
         painter.fillPath(path, sheen)
 
@@ -818,23 +891,61 @@ class IconButton(QAbstractButton):
         super().__init__(parent)
         self._kind = kind
         self._hover = False
+        self._glow_level = 0.0
+        self._glow_scale = 1.0
         self.setFixedSize(50, 50)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tooltip)
         self.clicked.connect(callback)
 
+        # Свечение при наведении: тень-ореол вокруг кнопки. Blur и альфа
+        # анимируются одним свойством glow, поэтому эффект плавный.
+        self._glow = QGraphicsDropShadowEffect(self)
+        self._glow.setOffset(0, 0)
+        self._glow.setBlurRadius(2)
+        self._glow.setColor(QColor(120, 180, 255, 0))
+        self.setGraphicsEffect(self._glow)
+
+        self._glow_anim = QPropertyAnimation(self, b"glow", self)
+        self._glow_anim.setDuration(180)
+        self._glow_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
     def apply_scale(self, scale: float) -> None:
-        """Круглая кнопка и её иконка масштабируются вместе с окном."""
+        """Круглая кнопка, иконка и ореол масштабируются вместе с окном."""
         size = max(30, round(50 * scale))
         self.setFixedSize(size, size)
+        self._glow_scale = max(0.7, scale)
+        self._set_glow(self._glow_level)
+
+    def _set_glow(self, value: float) -> None:
+        self._glow_level = max(0.0, min(1.0, float(value)))
+        self._glow.setBlurRadius(2 + 26 * self._glow_scale * self._glow_level)
+        self._glow.setColor(QColor(120, 180, 255, round(200 * self._glow_level)))
+        self.update()
+
+    def _animate_glow(self, target: float) -> None:
+        self._glow_anim.stop()
+        self._glow_anim.setStartValue(self._glow_level)
+        self._glow_anim.setEndValue(target)
+        self._glow_anim.start()
+
+    def _get_glow(self) -> float:
+        return self._glow_level
+
+    def _set_glow_property(self, value: float) -> None:
+        self._set_glow(value)
+
+    glow = pyqtProperty(float, fget=_get_glow, fset=_set_glow_property)
 
     def enterEvent(self, event) -> None:
         self._hover = True
+        self._animate_glow(1.0)
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
         self._hover = False
+        self._animate_glow(0.0)
         self.update()
         super().leaveEvent(event)
 
@@ -928,81 +1039,369 @@ class IconButton(QAbstractButton):
                         )
                     )
 
-        elif self._kind == "terminal":  # терминал
-            body = QRectF(r.left() + w * 0.10, r.top() + h * 0.12, w * 0.80, h * 0.76)
-            painter.drawRoundedRect(body, 3.0, 3.0)
-            painter.drawLine(
-                QPointF(body.left() + w * 0.20, cy - h * 0.12),
-                QPointF(body.left() + w * 0.33, cy),
-            )
-            painter.drawLine(
-                QPointF(body.left() + w * 0.20, cy + h * 0.12),
-                QPointF(body.left() + w * 0.33, cy),
-            )
-            painter.drawLine(
-                QPointF(body.left() + w * 0.43, cy + h * 0.14),
-                QPointF(body.right() - w * 0.16, cy + h * 0.14),
-            )
 
+class HeaderButton(QAbstractButton):
+    """Кнопка шапки с векторной иконкой: шестерёнка, «свернуть», «закрыть»."""
 
-class ToggleSwitch(QAbstractButton):
-    """Компактный переключатель-пилюля (автозапуск) с анимацией бегунка."""
-
-    def __init__(self, checked: bool = False, parent: QWidget | None = None):
+    def __init__(self, kind: str, tooltip: str, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setCheckable(True)
-        self.setFixedSize(42, 24)
+        self._kind = kind
+        self._hover = False
+        self.setFixedSize(32, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._offset = 1.0 if checked else 0.0
-
-        self._anim = QPropertyAnimation(self, b"offset", self)
-        self._anim.setDuration(160)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        super().setChecked(checked)
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
 
     def apply_scale(self, scale: float) -> None:
-        """Переключатель уменьшается/увеличивается вместе с шапкой."""
         self.setFixedSize(
-            max(30, round(42 * scale)), max(18, round(24 * scale))
+            max(22, round(32 * scale)), max(18, round(26 * scale))
         )
 
-    def setChecked(self, checked: bool) -> None:
-        super().setChecked(checked)
-        self._anim.stop()
-        self._anim.setStartValue(self._offset)
-        self._anim.setEndValue(1.0 if checked else 0.0)
-        self._anim.start()
-
-    def _get_offset(self) -> float:
-        return self._offset
-
-    def _set_offset(self, value: float) -> None:
-        self._offset = max(0.0, min(1.0, float(value)))
+    def enterEvent(self, event) -> None:
+        self._hover = True
         self.update()
+        super().enterEvent(event)
 
-    offset = pyqtProperty(float, fget=_get_offset, fset=_set_offset)
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if not self.isEnabled():
-            painter.setOpacity(0.35)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        radius = min(8.0, rect.height() * 0.34)
+        is_close = self._kind == "close"
 
-        width, height = self.width(), self.height()
-        radius = height / 2.0
-        track = QColor(52, 211, 153) if self.isChecked() else QColor(255, 255, 255, 34)
-        painter.setPen(QPen(QColor(255, 255, 255, 46), 1))
-        painter.setBrush(track)
-        painter.drawRoundedRect(
-            QRectF(0.5, 0.5, width - 1, height - 1), radius, radius
+        if self._hover:
+            # Крестик при наведении становится красным, остальные — светлее.
+            fill = (
+                QColor(229, 72, 77, 235)
+                if is_close
+                else QColor(255, 255, 255, 30)
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, radius, radius)
+
+        color = (
+            QColor(255, 255, 255, 245)
+            if self._hover and is_close
+            else QColor(200, 207, 216)
+        )
+        width = max(1.2, rect.width() * 0.055)
+        painter.setPen(
+            QPen(
+                color,
+                width,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        center = rect.center()
+        cx, cy = center.x(), center.y()
+        size = min(rect.width(), rect.height())
+
+        if is_close:
+            delta = size * 0.22
+            painter.drawLine(
+                QPointF(cx - delta, cy - delta), QPointF(cx + delta, cy + delta)
+            )
+            painter.drawLine(
+                QPointF(cx - delta, cy + delta), QPointF(cx + delta, cy - delta)
+            )
+        elif self._kind == "minimize":
+            delta = size * 0.22
+            painter.drawLine(QPointF(cx - delta, cy), QPointF(cx + delta, cy))
+        elif self._kind == "gear":
+            # Шестерёнка: 8 зубцов, внешнее кольцо и отверстие в центре.
+            inner = size * 0.24
+            outer = size * 0.33
+            for index in range(8):
+                angle = math.radians(index * 45)
+                painter.drawLine(
+                    QPointF(cx + math.cos(angle) * inner, cy + math.sin(angle) * inner),
+                    QPointF(cx + math.cos(angle) * outer, cy + math.sin(angle) * outer),
+                )
+            painter.drawEllipse(center, size * 0.19, size * 0.19)
+            painter.drawEllipse(center, size * 0.07, size * 0.07)
+
+
+class AnimatedButton(QPushButton):
+    """Кнопка «Рассчитать» с плавным наведением и анимацией нажатия."""
+
+    def __init__(self, text: str, parent: QWidget | None = None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(38)
+        self._hover = 0.0
+        self._press = 0.0
+        self._radius = 12.0
+        self._font_px = 14
+
+        self._hover_anim = QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setDuration(160)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self._press_anim = QPropertyAnimation(self, b"pressProgress", self)
+        self._press_anim.setDuration(90)
+        self._press_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self.pressed.connect(lambda: self._animate_press(1.0, 90))
+        self.released.connect(lambda: self._animate_press(0.0, 170))
+
+    def apply_scale(self, scale: float) -> None:
+        self._radius = max(8.0, 12.0 * scale)
+        self._font_px = max(11, round(14 * scale))
+        self.setMinimumHeight(max(30, round(38 * scale)))
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        if self.isEnabled():
+            self._animate(self._hover_anim, b"hoverProgress", 1.0, 160)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._animate(self._hover_anim, b"hoverProgress", 0.0, 160)
+        super().leaveEvent(event)
+
+    def _animate_press(self, target: float, duration: int) -> None:
+        self._animate(self._press_anim, b"pressProgress", target, duration)
+
+    def _animate(self, anim, prop: bytes, target: float, duration: int) -> None:
+        anim.stop()
+        anim.setDuration(duration)
+        anim.setStartValue(self._hover if prop == b"hoverProgress" else self._press)
+        anim.setEndValue(target)
+        anim.start()
+
+    def _get_hover(self) -> float:
+        return self._hover
+
+    def _set_hover(self, value: float) -> None:
+        self._hover = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    hoverProgress = pyqtProperty(float, fget=_get_hover, fset=_set_hover)
+
+    def _get_press(self) -> float:
+        return self._press
+
+    def _set_press(self, value: float) -> None:
+        self._press = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    pressProgress = pyqtProperty(float, fget=_get_press, fset=_set_press)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        inset = 1.5 * self._press
+        rect = QRectF(self.rect()).adjusted(
+            0.5 + inset, 0.5 + inset, -0.5 - inset, -0.5 - inset
         )
 
-        margin = 3.0
-        knob_size = height - margin * 2
-        knob_x = margin + self._offset * (width - margin * 2 - knob_size)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 245))
-        painter.drawEllipse(QRectF(knob_x, margin, knob_size, knob_size))
+        base = QColor(255, 255, 255, 36)  # rgba(255,255,255,0.14)
+        hover = QColor(255, 255, 255, 56)  # rgba(255,255,255,0.22)
+        fill = _mix_color(base, hover, self._hover)
+        fill = _mix_color(fill, QColor(255, 255, 255, 18), self._press)
+        border = QColor(255, 255, 255, round(51 + 20 * self._hover))
+
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, self._radius, self._radius)
+
+        if self.hasFocus():
+            focus = rect.adjusted(2, 2, -2, -2)
+            painter.setPen(QPen(QColor(130, 180, 255, 130), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(
+                focus, max(4.0, self._radius - 2), max(4.0, self._radius - 2)
+            )
+
+        font = self.font()
+        font.setPixelSize(self._font_px)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(
+            QColor(255, 255, 255, 255 if self.isEnabled() else 120)
+        )
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+
+
+class GlassCheckBox(QCheckBox):
+    """Чекбокс с кастомным стеклянным индикатором и галочкой."""
+
+    def __init__(self, text: str, parent: QWidget | None = None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(26)
+        self._hover = False
+        font = self.font()
+        font.setPixelSize(13)
+        self.setFont(font)
+
+    def sizeHint(self) -> QSize:
+        metrics = self.fontMetrics()
+        return QSize(
+            16 + 10 + metrics.horizontalAdvance(self.text()) + 6,
+            max(26, metrics.height() + 8),
+        )
+
+    def enterEvent(self, event) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = 16.0
+        indicator = QRectF(0.5, (self.height() - box) / 2.0, box, box)
+        checked = self.isChecked()
+
+        if not self.isEnabled():
+            painter.setOpacity(0.4)
+
+        fill = QColor(255, 255, 255, 12) if not checked else QColor(90, 140, 255, 215)
+        if self._hover:
+            fill = _mix_color(fill, QColor(255, 255, 255, 40), 0.35)
+        border = (
+            QColor(255, 255, 255, 60)
+            if not checked
+            else QColor(130, 180, 255, 240)
+        )
+        painter.setPen(QPen(border, 1.2))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(indicator, 5, 5)
+
+        if checked:
+            painter.setPen(
+                QPen(
+                    QColor(255, 255, 255, 245),
+                    1.8,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            check = QPainterPath(
+                QPointF(
+                    indicator.left() + indicator.width() * 0.24,
+                    indicator.center().y(),
+                )
+            )
+            check.lineTo(
+                indicator.left() + indicator.width() * 0.44,
+                indicator.bottom() - indicator.height() * 0.28,
+            )
+            check.lineTo(
+                indicator.right() - indicator.width() * 0.20,
+                indicator.top() + indicator.height() * 0.26,
+            )
+            painter.drawPath(check)
+
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(130, 180, 255, 110), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(
+                QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6
+            )
+
+        painter.setPen(QColor("#E6E8EB") if self.isEnabled() else QColor("#98A0AA"))
+        text_rect = QRectF(
+            box + 10, 0, self.width() - box - 10, self.height()
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self.text(),
+        )
+
+
+class SettingsPopup(QFrame):
+    """Мини-меню настроек под шестерёнкой: автозапуск и «поверх всех окон»."""
+
+    startup_changed = pyqtSignal(bool)
+    on_top_changed = pyqtSignal(bool)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setObjectName("settingsPopup")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedWidth(240)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        title = QLabel("НАСТРОЙКИ")
+        title.setObjectName("settingsTitle")
+        layout.addWidget(title)
+        layout.addSpacing(2)
+
+        self.startup = GlassCheckBox("Добавить в автозапуск")
+        self.startup.setChecked(is_startup_enabled())
+        if winreg is None:
+            self.startup.setEnabled(False)
+            self.startup.setToolTip("Автозапуск доступен только в Windows")
+        else:
+            self.startup.setToolTip(
+                "Запускать дашборд при входе в Windows (HKCU\\...\\Run)"
+            )
+            self.startup.toggled.connect(self.startup_changed)
+        layout.addWidget(self.startup)
+
+        self.on_top = GlassCheckBox("Поверх всех окон")
+        self.on_top.setToolTip("Держать дашборд над остальными окнами")
+        self.on_top.toggled.connect(self.on_top_changed)
+        layout.addWidget(self.on_top)
+
+        self.adjustSize()
+
+    def paintEvent(self, event) -> None:
+        # Фон popup рисуем вручную: у top-level окна с WA_TranslucentBackground
+        # QSS-фон может не отрисоваться, а нам нужны скруглённые углы.
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 14, 14)
+        painter.fillPath(path, QColor(24, 24, 28, 248))
+        painter.setPen(QPen(QColor(255, 255, 255, 31), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+    def refresh(self, startup_enabled: bool, on_top: bool) -> None:
+        """Синхронизирует галочки с реальным состоянием перед показом меню."""
+        self.startup.blockSignals(True)
+        self.startup.setChecked(startup_enabled)
+        self.startup.blockSignals(False)
+        self.on_top.blockSignals(True)
+        self.on_top.setChecked(on_top)
+        self.on_top.blockSignals(False)
+        self.adjustSize()
+
+    def set_startup_checked(self, checked: bool) -> None:
+        self.startup.blockSignals(True)
+        self.startup.setChecked(checked)
+        self.startup.blockSignals(False)
 
 
 # ---------------------------------------------------------------------------
@@ -1102,9 +1501,7 @@ class FinanceWidget(GlassCard):
         self._amount = self._add_input("Сумма вклада (руб)", "например, 150 000")
         self._rate = self._add_input("Процент по вкладу (%)", "например, 7,5")
 
-        self._button = QPushButton("Рассчитать")
-        self._button.setObjectName("primaryButton")
-        self._button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._button = AnimatedButton("Рассчитать")
         self._button.clicked.connect(self._calculate)
         self.body.addWidget(self._button)
 
@@ -1134,6 +1531,7 @@ class FinanceWidget(GlassCard):
     def apply_scale(self, scale: float) -> None:
         super().apply_scale(scale)
         self.body.setSpacing(max(4, round(8 * scale)))
+        self._button.apply_scale(scale)
         for row in self._result_rows:
             row.setSpacing(max(4, round(8 * scale)))
 
@@ -1363,21 +1761,12 @@ def open_calculator() -> None:
     _spawn(["calc.exe"] if sys.platform == "win32" else ["gnome-calculator"])
 
 
-def open_terminal() -> None:
-    if sys.platform == "win32":
-        # Windows Terminal есть не везде — откатываемся на классический cmd.
-        if not _spawn(["wt.exe"]):
-            _spawn(["cmd.exe"])
-    else:
-        _spawn(["x-terminal-emulator"])
-
-
 # ---------------------------------------------------------------------------
 # Автозапуск в Windows (реестр HKCU\...\Run)
 # ---------------------------------------------------------------------------
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_REG_VALUE_NAME = "LiquidGlassWidget"
+_REG_VALUE_NAME = APP_NAME
 
 
 def _startup_command() -> str:
@@ -1455,7 +1844,6 @@ class LauncherWidget(GlassCard):
         ("folder", "Проводник", open_explorer),
         ("notepad", "Блокнот", open_notepad),
         ("calculator", "Калькулятор", open_calculator),
-        ("terminal", "Терминал", open_terminal),
     )
 
     def __init__(self, parent: QWidget | None = None):
@@ -1508,45 +1896,22 @@ class TitleBar(QWidget):
         layout.addWidget(title)
         layout.addStretch(1)
 
-        # Переключатель автозапуска: состояние читаем прямо из реестра.
-        self.startup_label = QLabel("Автозапуск")
-        self.startup_label.setObjectName("startupLabel")
-        apply_shadow(self.startup_label, blur=8, alpha=170)
-        self.startup_toggle = ToggleSwitch(is_startup_enabled())
-        apply_shadow(self.startup_toggle, blur=8, alpha=120)
-        self.startup_toggle.setAccessibleName("Автозапуск")
-        if winreg is None:
-            self.startup_toggle.setEnabled(False)
-            self.startup_label.setEnabled(False)
-            self.startup_toggle.setToolTip("Автозапуск доступен только в Windows")
-        else:
-            self.startup_toggle.setToolTip(
-                "Запускать дашборд при входе в Windows (HKCU\\...\\Run)"
-            )
-            self.startup_toggle.toggled.connect(self._on_startup_toggled)
-        layout.addWidget(self.startup_label)
-        layout.addWidget(self.startup_toggle)
+        # Кнопки шапки: настройки, свернуть, закрыть. Иконки векторные,
+        # поэтому не зависят от шрифтов и одинаково выглядят на любой Windows.
+        self.settings_button = HeaderButton("gear", "Настройки")
+        self.settings_button.clicked.connect(self._window.show_settings)
+        layout.addWidget(self.settings_button)
 
-        minimize = QPushButton("—")
-        minimize.setObjectName("windowButton")
-        minimize.setFixedSize(32, 26)
-        minimize.setCursor(Qt.CursorShape.PointingHandCursor)
-        minimize.setToolTip("Свернуть")
-        minimize.clicked.connect(self._window.showMinimized)
-        layout.addWidget(minimize)
-        self._minimize = minimize
+        self.minimize_button = HeaderButton("minimize", "Свернуть")
+        self.minimize_button.clicked.connect(self._window.showMinimized)
+        layout.addWidget(self.minimize_button)
 
-        close = QPushButton("×")
-        close.setObjectName("closeButton")
-        close.setFixedSize(32, 26)
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setToolTip("Закрыть")
-        close.clicked.connect(self._window.close)
-        layout.addWidget(close)
-        self._close = close
+        self.close_button = HeaderButton("close", "Закрыть")
+        self.close_button.clicked.connect(self._window.close)
+        layout.addWidget(self.close_button)
 
     def apply_scale(self, scale: float) -> None:
-        """Шапка, переключатель и кнопки масштабируются вместе с окном."""
+        """Шапка и её кнопки масштабируются вместе с окном."""
         self.setFixedHeight(max(36, round(54 * scale)))
         self._layout.setContentsMargins(
             max(4, round(10 * scale)),
@@ -1555,20 +1920,12 @@ class TitleBar(QWidget):
             max(2, round(4 * scale)),
         )
         self._layout.setSpacing(max(2, round(6 * scale)))
-        width = max(22, round(32 * scale))
-        height = max(18, round(26 * scale))
-        self._minimize.setFixedSize(width, height)
-        self._close.setFixedSize(width, height)
-        self.startup_toggle.apply_scale(scale)
-
-    def _on_startup_toggled(self, enabled: bool) -> None:
-        """Пишет/удаляет запись в реестре и откатывает переключатель при ошибке."""
-        if set_startup_enabled(enabled):
-            return
-        self.startup_toggle.blockSignals(True)
-        self.startup_toggle.setChecked(not enabled)
-        self.startup_toggle.blockSignals(False)
-        self.startup_toggle.setToolTip("Не удалось изменить автозапуск")
+        for button in (
+            self.settings_button,
+            self.minimize_button,
+            self.close_button,
+        ):
+            button.apply_scale(scale)
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1600,13 +1957,18 @@ class MainDashboard(QWidget):
 
     def __init__(self):
         super().__init__()
+        self.setObjectName("dashboard")
         self.setWindowTitle("Liquid Glass Dashboard")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # Локальный стиль окна: фон полностью прозрачный, карточки рисуют себя
+        # сами. Селектор по objectName не задевает дочерние виджеты.
+        self.setStyleSheet("#dashboard { background: transparent; }")
         # Минимум небольшой: при нехватке места появляется прокрутка, а не обрезка.
         self.setMinimumSize(520, 420)
 
         self._blur_applied = False
+        self._blur_hwnd = 0
         self._mask_size = None
         self._mode = "wide"
         self._scale = 1.0
@@ -1647,6 +2009,11 @@ class MainDashboard(QWidget):
         self._scroll.setWidget(self._content)
         self._root.addWidget(self._scroll, 1)
         self._build_grid("wide")
+
+        # Мини-меню настроек: автозапуск и «поверх всех окон».
+        self.settings_popup = SettingsPopup(self)
+        self.settings_popup.startup_changed.connect(self._on_startup_checked)
+        self.settings_popup.on_top_changed.connect(self._on_on_top_checked)
 
         # resizeEvent приходит на каждый пиксель — пересчитываем адаптив с задержкой.
         self._layout_timer = QTimer(self)
@@ -1751,13 +2118,67 @@ class MainDashboard(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if not self._blur_applied:
+        # После смены WindowStaysOnTopHint Qt пересоздаёт нативное окно,
+        # поэтому акрил включаем заново, если handle изменился.
+        hwnd = int(self.winId())
+        if not self._blur_applied or hwnd != self._blur_hwnd:
             self._blur_applied = True
-            # Вызывается после создания нативного окна (winId уже существует).
+            self._blur_hwnd = hwnd
             enable_native_blur(self)
             self.update()
         # Первичная раскладка/масштаб после того, как окно получило размер.
         self._apply_responsive()
+
+    def show_settings(self) -> None:
+        """Показывает мини-меню под шестерёнкой, не трогая главное окно."""
+        popup = self.settings_popup
+        on_top = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        popup.refresh(is_startup_enabled(), on_top)
+
+        gear = self.title_bar.settings_button
+        anchor = gear.mapToGlobal(QPoint(gear.width(), gear.height() + 8))
+        x = anchor.x() - popup.width()
+        y = anchor.y()
+        screen = self.screen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.left() + 8, min(x, area.right() - popup.width() - 8))
+            y = max(area.top() + 8, min(y, area.bottom() - popup.height() - 8))
+        popup.move(x, y)
+        popup.show()
+
+    def _on_startup_checked(self, enabled: bool) -> None:
+        """Пишет/удаляет запись в реестре; при ошибке возвращает галочку."""
+        if set_startup_enabled(enabled):
+            return
+        self.settings_popup.set_startup_checked(not enabled)
+
+    def _on_on_top_checked(self, enabled: bool) -> None:
+        self.set_always_on_top(enabled)
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        """Включает/выключает WindowStaysOnTopHint, сохраняя позицию окна."""
+        current = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if current == enabled:
+            return
+        geometry = self.geometry()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        # Смена флагов пересоздаёт нативное окно: сбрасываем кэш акрила/маски.
+        self._blur_applied = False
+        self._blur_hwnd = 0
+        self._mask_size = None
+        self.show()
+        self.setGeometry(geometry)
+        self.raise_()
+
+    def event(self, event) -> bool:
+        # Клик по другому окну или рабочему столу присылает WindowDeactivate.
+        # Намеренно игнорируем: дашборд не скрывается и не закрывается
+        # при потере фокуса и при клике по прозрачным областям.
+        if event.type() == QEvent.Type.WindowDeactivate:
+            event.ignore()
+            return True
+        return super().event(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1781,8 +2202,14 @@ class MainDashboard(QWidget):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
+        self.settings_popup.hide()
         self.temperature.stop()
         super().closeEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        # Клик по пустому прозрачному месту окна не закрывает и не сворачивает
+        # дашборд: событие просто поглощается, никаких действий не выполняем.
+        event.accept()
 
 
 def main() -> int:
@@ -1811,9 +2238,7 @@ def main() -> int:
         # Свой AppUserModelID — иначе Windows может показать иконку Python
         # вместо иконки приложения на панели задач.
         with contextlib.suppress(Exception):
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "LiquidGlassWidget"
-            )
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_NAME)
 
     font = QFont()
     font.setFamilies(["Segoe UI", "Inter", "Noto Sans", "DejaVu Sans"])
