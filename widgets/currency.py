@@ -203,8 +203,10 @@ class CurrencyWidget(GlassCard):
 
     def _make_currency_combo(self) -> QComboBox:
         combo = QComboBox()
+        combo.blockSignals(True)
         for code in CONVERT_CODES:
             combo.addItem(f"{code} · {CURRENCY_NAMES[code]}", code)
+        combo.blockSignals(False)
         combo.currentIndexChanged.connect(self._recalculate)
         return combo
 
