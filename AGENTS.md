@@ -60,11 +60,10 @@ checkbox is disabled and all functions return `False`.
   `WA_NoSystemBackground`, an explicit transparent `central_widget`, and
   `main_layout` margins 0. `QMainWindow` without a central widget or without
   the transparent stylesheet can paint a black rectangle on Windows.
-- Frameless resize: `nativeEvent(WM_NCHITTEST)` returns HTLEFT/HTRIGHT/HTTOP/
-  HTBOTTOM and corner codes for an 8 px (DPI-scaled) perimeter. `WM_NCHITTEST`
-  lParam is in physical pixels, so `GetWindowRect` is used instead of Qt's
-  logical geometry. A transparent `QSizeGrip` in the bottom-right corner is the
-  cross-platform fallback.
+- Frameless resize: eight transparent `ResizeHandle` widgets sit on the
+  perimeter (6 px edges, 10 px corners). They resize the window with
+  `setGeometry` and clamp to `minimumSize`; no WinAPI hook is involved, so a
+  native message cannot crash startup.
 - `GlassCard` paints its own background/border (QSS cannot animate rgba) and
   animates `hoverProgress` for 200 ms: card color 30,30,30,0.7 → 50,50,50,0.8
   and shadow blur 30 → 44. Enter/Leave of child widgets are filtered so hover

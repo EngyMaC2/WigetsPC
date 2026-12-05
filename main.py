@@ -14,7 +14,7 @@
     * меню настроек под шестерёнкой: автозапуск HKCU\\...\\Run и «поверх всех
       окон» (WindowStaysOnTopHint);
     * потеря фокуса и клик по прозрачной области не закрывают окно;
-    * окно растягивается за края и углы (WM_NCHITTEST + QSizeGrip);
+    * окно растягивается за края и углы (прозрачные Qt-хэндлы);
     * сборка в один .exe через PyInstaller (см. build.bat), ресурсы ищутся
       с учётом sys._MEIPASS.
 
@@ -64,6 +64,7 @@ from PyQt6.QtCore import (
     QPoint,
     QPointF,
     QPropertyAnimation,
+    QRect,
     QRectF,
     QRegularExpression,
     QSize,
@@ -99,7 +100,6 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
-    QSizeGrip,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -1947,6 +1947,67 @@ class TitleBar(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class ResizeHandle(QWidget):
+    """Прозрачная полоса у края окна для ручного изменения размера.
+
+    Не использует WinAPI: двигает QMainWindow через setGeometry, поэтому
+    одинаково работает на Windows и в тестах под offscreen-платформой.
+    """
+
+    def __init__(self, window: QWidget, edges: Qt.Edge, cursor: Qt.CursorShape):
+        super().__init__(window)
+        self._window = window
+        self._edges = edges
+        self._start_geometry: QRect | None = None
+        self._start_global: QPoint | None = None
+        self.setCursor(cursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet("background: transparent;")
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start_geometry = self._window.geometry()
+            self._start_global = event.globalPosition().toPoint()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._start_geometry is None or self._start_global is None:
+            return
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        delta = event.globalPosition().toPoint() - self._start_global
+        geometry = self._resized_geometry(self._start_geometry, delta)
+        if geometry != self._window.geometry():
+            self._window.setGeometry(geometry)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._start_geometry = None
+        self._start_global = None
+        event.accept()
+
+    def _resized_geometry(self, start: QRect, delta: QPoint) -> QRect:
+        left, top = start.left(), start.top()
+        right, bottom = start.right(), start.bottom()
+        min_width = max(1, self._window.minimumWidth())
+        min_height = max(1, self._window.minimumHeight())
+
+        if self._edges & Qt.Edge.LeftEdge:
+            left = min(left + delta.x(), right - min_width + 1)
+        if self._edges & Qt.Edge.RightEdge:
+            right = max(right + delta.x(), left + min_width - 1)
+        if self._edges & Qt.Edge.TopEdge:
+            top = min(top + delta.y(), bottom - min_height + 1)
+        if self._edges & Qt.Edge.BottomEdge:
+            bottom = max(bottom + delta.y(), top + min_height - 1)
+
+        return QRect(QPoint(left, top), QPoint(right, bottom))
+
+
 class MainDashboard(QMainWindow):
     """Главное окно: адаптивная сетка карточек и общий масштаб интерфейса."""
 
@@ -2034,15 +2095,36 @@ class MainDashboard(QMainWindow):
         self.settings_popup.startup_changed.connect(self._on_startup_checked)
         self.settings_popup.on_top_changed.connect(self._on_on_top_checked)
 
-        # Видимый (но прозрачный) захват в правом нижнем углу. На Windows
-        # основные края обрабатывает nativeEvent(WM_NCHITTEST), а QSizeGrip
-        # остаётся страховкой и работает на других платформах.
-        self._size_grip = QSizeGrip(self.central_widget)
-        self._size_grip.setObjectName("sizeGrip")
-        self._size_grip.setFixedSize(18, 18)
-        self._size_grip.setStyleSheet("background: transparent;")
-        self._size_grip.setToolTip("Потяните, чтобы изменить размер")
-        self._size_grip.raise_()
+        # Прозрачные полосы по периметру: тянут окно через setGeometry.
+        # В отличие от WinAPI-хуков, это не может уронить приложение на старте.
+        self._resize_handles = [
+            ResizeHandle(self, Qt.Edge.LeftEdge, Qt.CursorShape.SizeHorCursor),
+            ResizeHandle(self, Qt.Edge.RightEdge, Qt.CursorShape.SizeHorCursor),
+            ResizeHandle(self, Qt.Edge.TopEdge, Qt.CursorShape.SizeVerCursor),
+            ResizeHandle(self, Qt.Edge.BottomEdge, Qt.CursorShape.SizeVerCursor),
+            ResizeHandle(
+                self,
+                Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+                Qt.CursorShape.SizeFDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+                Qt.CursorShape.SizeBDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+                Qt.CursorShape.SizeBDiagCursor,
+            ),
+            ResizeHandle(
+                self,
+                Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+                Qt.CursorShape.SizeFDiagCursor,
+            ),
+        ]
+        for handle in self._resize_handles:
+            handle.raise_()
 
         # resizeEvent приходит на каждый пиксель — пересчитываем адаптив с задержкой.
         self._layout_timer = QTimer(self)
@@ -2259,74 +2341,30 @@ class MainDashboard(QMainWindow):
             return True
         return super().event(event)
 
-    def nativeEvent(self, eventType, message):
-        """Разрешает растягивание безрамочного окна за края и углы на Windows.
-
-        У FramelessWindowHint нет системной рамки, поэтому Qt не получает
-        стандартные зоны resize. Возвращаем DefWindowProc коды HTLEFT/HTRIGHT/
-        HTTOP/HTBOTTOM и их комбинации для полосы 8 px по периметру.
-        """
-        if sys.platform == "win32" and bytes(eventType) in (
-            b"windows_generic_MSG",
-            b"windows_dispatcher_MSG",
-        ):
-            try:
-                from ctypes import wintypes
-
-                msg = wintypes.MSG.from_address(int(message))
-            except (ImportError, TypeError, ValueError):
-                return super().nativeEvent(eventType, message)
-
-            if msg.message == 0x0084:  # WM_NCHITTEST
-                lparam = int(msg.lParam)
-                x = ctypes.c_short(lparam & 0xFFFF).value
-                y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-
-                rect = wintypes.RECT()
-                try:
-                    user32 = ctypes.windll.user32
-                    if not user32.GetWindowRect(
-                        wintypes.HWND(int(self.winId())), ctypes.byref(rect)
-                    ):
-                        return super().nativeEvent(eventType, message)
-                except (AttributeError, OSError):
-                    return super().nativeEvent(eventType, message)
-
-                # WM_NCHITTEST приходит в физических пикселях, а Qt geometry —
-                # в логических, поэтому границу масштабируем под DPI.
-                border = max(6, round(8 * self.devicePixelRatioF()))
-                on_left = x < rect.left + border
-                on_right = x >= rect.right - border
-                on_top = y < rect.top + border
-                on_bottom = y >= rect.bottom - border
-
-                if on_top and on_left:
-                    return True, 13  # HTTOPLEFT
-                if on_top and on_right:
-                    return True, 14  # HTTOPRIGHT
-                if on_bottom and on_left:
-                    return True, 16  # HTBOTTOMLEFT
-                if on_bottom and on_right:
-                    return True, 17  # HTBOTTOMRIGHT
-                if on_left:
-                    return True, 10  # HTLEFT
-                if on_right:
-                    return True, 11  # HTRIGHT
-                if on_top:
-                    return True, 12  # HTTOP
-                if on_bottom:
-                    return True, 15  # HTBOTTOM
-
-        return super().nativeEvent(eventType, message)
+    def _position_resize_handles(self) -> None:
+        """Раскладывает прозрачные полосы по краям и углам окна."""
+        if not hasattr(self, "_resize_handles"):
+            return
+        width, height = self.width(), self.height()
+        edge = 6
+        corner = 10
+        geometries = (
+            (0, corner, edge, max(0, height - 2 * corner)),  # left
+            (width - edge, corner, edge, max(0, height - 2 * corner)),  # right
+            (corner, 0, max(0, width - 2 * corner), edge),  # top
+            (corner, height - edge, max(0, width - 2 * corner), edge),  # bottom
+            (0, 0, corner, corner),  # top-left
+            (width - corner, 0, corner, corner),  # top-right
+            (0, height - corner, corner, corner),  # bottom-left
+            (width - corner, height - corner, corner, corner),  # bottom-right
+        )
+        for handle, geometry in zip(self._resize_handles, geometries):
+            handle.setGeometry(*geometry)
+            handle.raise_()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "_size_grip"):
-            self._size_grip.move(
-                self.central_widget.width() - self._size_grip.width(),
-                self.central_widget.height() - self._size_grip.height(),
-            )
-            self._size_grip.raise_()
+        self._position_resize_handles()
         # Меню позиционируется относительно шестерёнки: при resize прячем,
         # чтобы оно не оказалось в случайном месте.
         if hasattr(self, "settings_popup") and self.settings_popup.isVisible():
