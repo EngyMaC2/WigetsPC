@@ -51,6 +51,8 @@ PROFESSIONS = [
 API_URL = "https://opendata.trudvsem.ru/api/v1/vacancies?text={}&limit=1"
 USER_AGENT = "LiquidGlassWidgets/1.0 (Windows; career widget)"
 
+_ORPHAN_WORKERS: set[QThread] = set()
+
 
 class _CareerWorker(QThread):
     ready = pyqtSignal(list, str)
@@ -224,10 +226,15 @@ class CareerWidget(GlassCard):
 
     def stop(self) -> None:
         worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.stop()
-            worker.wait(3000)
         self._worker = None
+        if worker is None or not worker.isRunning():
+            return
+        worker.stop()
+        if worker.wait(3000):
+            return
+        worker.setParent(None)
+        _ORPHAN_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ORPHAN_WORKERS.discard(w))
 
     def _apply(self, data: list, updated: str) -> None:
         self._data = [(str(name), int(count)) for name, count in data]

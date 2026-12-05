@@ -32,6 +32,8 @@ WIDGET_NAME = "Веб-клип"
 DEFAULT_SIZE = (420, 380)
 MIN_SIZE = (320, 280)
 
+_ORPHAN_WORKERS: set[QThread] = set()
+
 WINDOW_CAPTURE_AVAILABLE = False
 if sys.platform == "win32":
     try:
@@ -564,7 +566,11 @@ class WebClipWidget(GlassCard):
         worker = self._worker
         self._worker = None
         worker.requestInterruption()
-        worker.wait(2000)
+        if worker.wait(2000):
+            return
+        worker.setParent(None)
+        _ORPHAN_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ORPHAN_WORKERS.discard(w))
 
     def _start_capture(self) -> None:
         self._stop_capture()

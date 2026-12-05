@@ -22,6 +22,10 @@ WIDGET_NAME = "Быстрая заметка"
 DEFAULT_SIZE = (380, 360)
 MIN_SIZE = (300, 260)
 
+# Если микрофон не успел остановиться за отведённое время, поток нельзя
+# удалять вместе с окном: QThread упадёт с «Destroyed while running».
+_ORPHAN_WORKERS: set[QThread] = set()
+
 
 class _SpeechWorker(QThread):
     recognized = pyqtSignal(str)
@@ -176,10 +180,17 @@ class NotesWidget(GlassCard):
     def stop(self) -> None:
         """Не даём QThread остаться живым при закрытии виджета."""
         worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.stop()
-            worker.wait(5000)
         self._worker = None
+        if worker is None or not worker.isRunning():
+            return
+        worker.stop()
+        if worker.wait(1500):
+            return
+        # Микрофон/PyAudio не всегда прерывается сразу. Отвязываем поток от
+        # окна и держим ссылку до finished, иначе Qt уничтожит работающий QThread.
+        worker.setParent(None)
+        _ORPHAN_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ORPHAN_WORKERS.discard(w))
 
     def _note_text(self) -> str:
         text = self._editor.toPlainText().strip()

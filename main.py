@@ -1169,6 +1169,9 @@ def _co_initialize():
     return pythoncom
 
 
+_ORPHAN_THREADS: set[QThread] = set()
+
+
 class TemperatureWorker(QThread):
     """Опрос температуры в фоне: WMI может отвечать десятки миллисекунд,
     поэтому запросы нельзя выполнять в GUI-потоке."""
@@ -1183,7 +1186,13 @@ class TemperatureWorker(QThread):
 
     def stop(self) -> None:
         self._stop = True
-        self.wait(3000)
+        if self.wait(3000):
+            return
+        # WMI иногда отвечает дольше таймаута. Не позволяем окну уничтожить
+        # работающий QThread: отвязываем его и держим ссылку до finished.
+        self.setParent(None)
+        _ORPHAN_THREADS.add(self)
+        self.finished.connect(lambda w=self: _ORPHAN_THREADS.discard(w))
 
     def run(self) -> None:
         com = _co_initialize()

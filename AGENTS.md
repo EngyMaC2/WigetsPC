@@ -121,7 +121,9 @@ README style table.
 - Every widget that owns a QThread must expose `stop()` and wait for it:
   `WidgetWindow.closeEvent` calls `card.stop()` before `deleteLater()`. Career
   cancels its executor with `wait(timeout=...)`; loans uses `TextFetcher`
-  instead of a QThread.
+  instead of a QThread. If a stop wait times out (microphone, WMI, capture),
+  the worker is detached from the window and kept in a module-level orphan set
+  until `finished` — never destroy a running QThread with its parent.
 - Live-data widgets keep a `QSettings` cache and show the last successful data
   when a source fails. Sources: `cbr-xml-daily.ru` JSON + official CBR XML
   (`cp1251`) for currency, `cbr.ru/hd_base/KeyRate/` for the key rate, CBR XLSX
