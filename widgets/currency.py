@@ -1,6 +1,7 @@
 """Курсы валют ЦБ РФ с выбором закреплённых валют."""
 
 import json
+import xml.etree.ElementTree as ET
 
 from liquid_api import GlassCard, GlassCheckBox, TextFetcher
 from PyQt6.QtCore import QSettings, Qt, QTimer
@@ -17,7 +18,10 @@ WIDGET_NAME = "Курсы валют"
 DEFAULT_SIZE = (380, 300)
 MIN_SIZE = (280, 250)
 
-API_URL = "https://www.cbr-xml-daily.ru/daily_json.js"
+# Основной источник отдаёт готовый JSON с Previous. Официальный XML ЦБ —
+# резерв: он в windows-1251 и не содержит Previous, зато доступен без CDN.
+JSON_URL = "https://www.cbr-xml-daily.ru/daily_json.js"
+XML_URL = "https://www.cbr.ru/scripts/XML_daily.asp"
 DEFAULT_CODES = ["USD", "EUR", "CNY"]
 ALL_CODES = ["USD", "EUR", "CNY", "GBP", "JPY", "TRY", "KZT", "BYN"]
 
@@ -37,6 +41,7 @@ class CurrencyWidget(GlassCard):
             if str(code).upper() in ALL_CODES
         } or set(DEFAULT_CODES)
         self._rows: dict[str, tuple[QLabel, QLabel, QLabel]] = {}
+        self._fallback = False
 
         top = QHBoxLayout()
         top.setSpacing(6)
@@ -48,6 +53,12 @@ class CurrencyWidget(GlassCard):
         self._choose_button.setToolTip("Какие валюты закрепить")
         self._choose_button.clicked.connect(self._toggle_choices)
         top.addWidget(self._choose_button)
+        self._refresh_button = QPushButton("↻")
+        self._refresh_button.setObjectName("calendarNav")
+        self._refresh_button.setFixedWidth(30)
+        self._refresh_button.setToolTip("Обновить курсы сейчас")
+        self._refresh_button.clicked.connect(self._refresh)
+        top.addWidget(self._refresh_button)
         self.body.addLayout(top)
 
         self._rows_box = QWidget()
@@ -129,9 +140,14 @@ class CurrencyWidget(GlassCard):
             self._rows[code] = (name_label, value_label, delta_label)
 
     def _refresh(self) -> None:
-        self._fetcher.get(API_URL)
+        self._fallback = False
+        self._updated.setText("Загрузка…")
+        self._fetcher.get(JSON_URL, timeout_ms=15000)
 
     def _apply(self, text: str) -> None:
+        if self._fallback:
+            self._apply_xml(text)
+            return
         try:
             data = json.loads(text)
             valute = data["Valute"]
@@ -145,21 +161,64 @@ class CurrencyWidget(GlassCard):
                 previous = float(item.get("Previous", value)) / nominal
                 delta = value - previous
                 name_label.setText(str(item.get("Name", code)))
-                value_label.setText(f"{value:,.2f} ₽".replace(",", " ").replace(".", ","))
-                if abs(delta) < 0.005:
-                    delta_label.setText("0,00")
-                    delta_label.setObjectName("dataCaption")
-                else:
-                    sign = "+" if delta > 0 else "−"
-                    delta_label.setText(f"{sign}{abs(delta):.2f}".replace(".", ","))
-                    delta_label.setObjectName("positive" if delta > 0 else "negative")
+                value_label.setText(self._format_rate(value))
+                self._set_delta(delta_label, delta)
+            self._updated.setText(f"ЦБ РФ · {self._format_date(data.get('Date', ''))}")
+            self._updated.setToolTip("")
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            self._failed("Некорректный JSON ЦБ")
+
+    def _apply_xml(self, text: str) -> None:
+        try:
+            root = ET.fromstring(text)
+            valute = {item.findtext("CharCode"): item for item in root.findall("Valute")}
+            for code, (name_label, value_label, delta_label) in self._rows.items():
+                item = valute.get(code)
+                if item is None:
+                    name_label.setText("нет в источнике")
+                    continue
+                nominal = float((item.findtext("Nominal") or "1").replace(",", "."))
+                value = float((item.findtext("Value") or "0").replace(",", "."))
+                value /= nominal or 1.0
+                name_label.setText(item.findtext("Name") or code)
+                value_label.setText(self._format_rate(value))
+                # В официальном XML нет Previous: не показываем выдуманную дельту.
+                delta_label.setText("—")
+                delta_label.setObjectName("dataCaption")
                 delta_label.style().unpolish(delta_label)
                 delta_label.style().polish(delta_label)
-            self._updated.setText(f"ЦБ РФ · {data.get('Date', '')[:10]}")
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            self._failed("Некорректный ответ ЦБ")
+            self._updated.setText(f"ЦБ РФ · {root.get('Date', '')} · XML")
+            self._updated.setToolTip("Резервный источник ЦБ РФ")
+        except (ET.ParseError, TypeError, ValueError):
+            self._failed("Не удалось разобрать XML ЦБ")
+
+    @staticmethod
+    def _format_rate(value: float) -> str:
+        return f"{value:,.2f} ₽".replace(",", " ").replace(".", ",")
+
+    @staticmethod
+    def _format_date(value: str) -> str:
+        parts = str(value)[:10].split("-")
+        return ".".join(reversed(parts)) if len(parts) == 3 else str(value)[:10]
+
+    @staticmethod
+    def _set_delta(label: QLabel, delta: float) -> None:
+        if abs(delta) < 0.005:
+            label.setText("0,00")
+            label.setObjectName("dataCaption")
+        else:
+            sign = "+" if delta > 0 else "−"
+            label.setText(f"{sign}{abs(delta):.2f}".replace(".", ","))
+            label.setObjectName("positive" if delta > 0 else "negative")
+        label.style().unpolish(label)
+        label.style().polish(label)
 
     def _failed(self, message: str) -> None:
+        if not self._fallback:
+            self._fallback = True
+            self._updated.setText("Пробую официальный ЦБ…")
+            self._fetcher.get(XML_URL, timeout_ms=15000, encoding="cp1251")
+            return
         self._updated.setText("Нет соединения с ЦБ")
         self._updated.setToolTip(message)
 

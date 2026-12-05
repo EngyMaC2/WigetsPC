@@ -1,5 +1,7 @@
 """Быстрая заметка: сохранить мысль, продиктовать, отправить дальше."""
 
+import subprocess
+import sys
 import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -20,17 +22,52 @@ WIDGET_NAME = "Быстрая заметка"
 DEFAULT_SIZE = (380, 360)
 MIN_SIZE = (300, 260)
 
-try:
-    import speech_recognition as sr
-except ImportError:
-    sr = None
-
 
 class _SpeechWorker(QThread):
     recognized = pyqtSignal(str)
     failed = pyqtSignal(str)
+    status = pyqtSignal(str)
 
     def run(self) -> None:
+        try:
+            import pyaudio  # проверяем, что есть доступ к микрофону
+            import speech_recognition as sr
+        except (ImportError, OSError):
+            self.status.emit("Устанавливаю SpeechRecognition и PyAudio…")
+            command = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "SpeechRecognition",
+                "PyAudio",
+            ]
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+            except Exception as exc:  # noqa: BLE001 — pip может зависнуть/не запуститься
+                self.failed.emit(f"Не удалось запустить pip: {exc}")
+                return
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()[-500:]
+                self.failed.emit(
+                    "Не удалось установить зависимости для микрофона. "
+                    + detail
+                )
+                return
+            try:
+                import pyaudio  # noqa: F401
+                import speech_recognition as sr
+            except (ImportError, OSError) as exc:
+                self.failed.emit(f"Зависимости установлены, но микрофон недоступен: {exc}")
+                return
+
         try:
             recognizer = sr.Recognizer()
             with sr.Microphone() as source:
@@ -101,11 +138,6 @@ class NotesWidget(GlassCard):
         self._settings.setValue("widgets/notes/text", self._editor.toPlainText())
 
     def _dictate(self) -> None:
-        if sr is None:
-            self._status.setText(
-                "Для диктовки установите SpeechRecognition и PyAudio"
-            )
-            return
         if self._worker is not None and self._worker.isRunning():
             return
         self._mic_button.setEnabled(False)
@@ -113,8 +145,12 @@ class NotesWidget(GlassCard):
         self._worker = _SpeechWorker(self)
         self._worker.recognized.connect(self._on_speech)
         self._worker.failed.connect(self._on_speech_failed)
+        self._worker.status.connect(self._on_speech_status)
         self._worker.finished.connect(lambda: self._mic_button.setEnabled(True))
         self._worker.start()
+
+    def _on_speech_status(self, message: str) -> None:
+        self._status.setText(message)
 
     def _on_speech(self, text: str) -> None:
         prefix = "\n" if self._editor.toPlainText().strip() else ""

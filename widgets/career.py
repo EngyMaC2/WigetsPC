@@ -1,113 +1,246 @@
-"""Карьерный трек: спрос на профессию за 5 лет и прогноз."""
+"""Карьерный трек: живые топ-10 востребованных и дефицитных профессий."""
 
-from liquid_api import GlassCard, MiniChart
-from PyQt6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton
+import json
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+
+from liquid_api import GlassCard
+from PyQt6.QtCore import QSettings, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor
+from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+)
 
 WIDGET_ID = "career"
 WIDGET_NAME = "Карьерный трек"
-DEFAULT_SIZE = (400, 340)
-MIN_SIZE = (300, 290)
+DEFAULT_SIZE = (400, 380)
+MIN_SIZE = (300, 300)
 
-PROFESSIONS = {
-    "Python": {
-        "name": "Python-разработчик",
-        "history": [100, 108, 119, 131, 146],
-        "forecast": 158,
-    },
-    "Data": {
-        "name": "Аналитик данных",
-        "history": [100, 112, 126, 145, 163],
-        "forecast": 181,
-    },
-    "Design": {
-        "name": "UX/UI-дизайнер",
-        "history": [100, 104, 111, 116, 120],
-        "forecast": 124,
-    },
-    "DevOps": {
-        "name": "DevOps-инженер",
-        "history": [100, 115, 133, 151, 171],
-        "forecast": 193,
-    },
-}
+# Общий пул профессий, а не захардкоженный рейтинг. Рейтинг строится по
+# количеству вакансий, которые API «Работа России» отдаёт в реальном времени.
+PROFESSIONS = [
+    "Водитель",
+    "Учитель",
+    "Продавец",
+    "Бухгалтер",
+    "Медсестра",
+    "Программист",
+    "Слесарь",
+    "Электрик",
+    "Сварщик",
+    "Повар",
+    "Охранник",
+    "Курьер",
+    "Инженер",
+    "Дизайнер",
+    "Аналитик",
+    "Юрист",
+    "Экономист",
+    "Маркетолог",
+    "Строитель",
+    "Токарь",
+]
+
+API_URL = "https://opendata.trudvsem.ru/api/v1/vacancies?text={}&limit=1"
+USER_AGENT = "LiquidGlassWidgets/1.0 (Windows; career widget)"
+
+
+class _CareerWorker(QThread):
+    ready = pyqtSignal(list, str)
+    failed = pyqtSignal(str)
+
+    def run(self) -> None:
+        result: list[tuple[str, int]] = []
+        last_error = ""
+
+        def fetch(profession: str) -> tuple[str, int]:
+            url = API_URL.format(urllib.parse.quote(profession))
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
+            return profession, int(payload.get("meta", {}).get("total", 0))
+
+        # 20 запросов параллельно: последовательный обход занимал десятки секунд.
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            futures = [pool.submit(fetch, name) for name in PROFESSIONS]
+            for future in as_completed(futures):
+                try:
+                    result.append(future.result())
+                except Exception as exc:  # noqa: BLE001 — один запрос не ломает рейтинг
+                    last_error = str(exc)
+        if len(result) < 5:
+            self.failed.emit(last_error or "API не вернул данные")
+            return
+        self.ready.emit(result, datetime.now().isoformat(timespec="minutes"))
 
 
 class CareerWidget(GlassCard):
-    """Интерактивный график спроса по профессиям."""
+    """Топ-10 нужных и топ-10 ненужных профессий по числу вакансий."""
 
     def __init__(self, parent=None):
         super().__init__("Карьерный трек", parent)
-        self.body.setSpacing(7)
+        self.body.setSpacing(6)
+        self._settings = QSettings("LiquidGlass", "Dashboard")
+        self._data: list[tuple[str, int]] = []
+        self._mode = "need"
+        self._worker = None
 
-        chips = QHBoxLayout()
-        chips.setSpacing(5)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self._updated = QLabel("Загрузка…")
+        self._updated.setObjectName("caption")
+        top.addWidget(self._updated, 1)
+        self._refresh_button = QPushButton("Обновить")
+        self._refresh_button.setObjectName("calendarNav")
+        self._refresh_button.clicked.connect(self._refresh)
+        top.addWidget(self._refresh_button)
+        self.body.addLayout(top)
+
+        tabs = QHBoxLayout()
+        tabs.setSpacing(5)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
-        self._buttons: dict[str, QPushButton] = {}
-        for key, item in PROFESSIONS.items():
-            button = QPushButton(key)
-            button.setObjectName("careerChip")
-            button.setCheckable(True)
-            button.setToolTip(item["name"])
-            button.clicked.connect(
-                lambda checked=False, value=key: self._select(value)
-            )
-            self._group.addButton(button)
-            self._buttons[key] = button
-            chips.addWidget(button)
-        chips.addStretch(1)
-        self.body.addLayout(chips)
+        self._need_button = self._tab("Нужны", "need")
+        self._unneed_button = self._tab("Не нужны", "unneed")
+        tabs.addWidget(self._need_button)
+        tabs.addWidget(self._unneed_button)
+        tabs.addStretch(1)
+        self.body.addLayout(tabs)
 
-        self._title = QLabel("")
-        self._title.setObjectName("dataValue")
-        self._title.setWordWrap(True)
-        self.body.addWidget(self._title)
+        self._summary = QLabel("Топ-10 по числу открытых вакансий")
+        self._summary.setObjectName("dataCaption")
+        self.body.addWidget(self._summary)
 
-        self._chart = MiniChart()
-        self._chart.setMinimumHeight(100)
-        self.body.addWidget(self._chart, 1)
+        self._list = QListWidget()
+        self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._list.setMinimumHeight(150)
+        self._list.setStyleSheet(
+            "QListWidget { background: transparent; border: none; color: #E0E0E0; }"
+            "QListWidget::item { border-bottom: 1px solid rgba(255,255,255,0.06); "
+            "padding: 1px 0px; }"
+            "QScrollBar:vertical { background: transparent; width: 4px; margin: 0; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.20); "
+            "border-radius: 2px; min-height: 18px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        self.body.addWidget(self._list, 1)
 
-        self._caption = QLabel("")
+        self._caption = QLabel("Источник: «Работа России» · данные обновляются автоматически")
         self._caption.setObjectName("caption")
         self._caption.setWordWrap(True)
         self.body.addWidget(self._caption)
 
-        self._select("Python")
+        self._need_button.setChecked(True)
+        self._list.addItem("Загрузка рейтинга…")
+        self._load_cache()
+        self._timer = QTimer(self)
+        self._timer.setInterval(30 * 60 * 1000)
+        self._timer.timeout.connect(self._refresh)
+        self._timer.start()
+        QTimer.singleShot(50, self._refresh)
 
-    def set_theme(self, theme) -> None:
-        super().set_theme(theme)
-        self._chart.set_theme(theme)
+    def _tab(self, text: str, mode: str) -> QPushButton:
+        button = QPushButton(text)
+        button.setObjectName("careerChip")
+        button.setCheckable(True)
+        button.clicked.connect(lambda checked=False, value=mode: self._set_mode(value))
+        self._group.addButton(button)
+        return button
 
-    def _select(self, key: str) -> None:
-        item = PROFESSIONS[key]
-        self._buttons[key].setChecked(True)
-        self._title.setText(item["name"])
-        history = item["history"]
-        forecast = item["forecast"]
-        forecast_series = [history[-1]] * (len(history) - 1) + [forecast]
-        growth = (forecast - history[0]) / history[0] * 100
-        self._chart.set_series(
-            [
-                {
-                    "label": "Спрос",
-                    "values": history,
-                    "color": "#7DD3FC",
-                    "fill": True,
-                },
-                {
-                    "label": "Прогноз",
-                    "values": forecast_series,
-                    "color": "#A7F3D0",
-                    "dashed": True,
-                },
-            ],
-            labels=["2022", "2023", "2024", "2025", "2026", "2027"],
-            show_legend=True,
+    def _set_mode(self, mode: str) -> None:
+        self._mode = mode
+        self._need_button.setChecked(mode == "need")
+        self._unneed_button.setChecked(mode == "unneed")
+        self._summary.setText(
+            "Топ-10 по числу открытых вакансий"
+            if mode == "need"
+            else "Топ-10 с наименьшим числом вакансий"
         )
-        self._caption.setText(
-            f"Индекс спроса 2022 = 100 · прогноз 2027: {forecast} "
-            f"({growth:+.0f}% за 6 лет)"
-        )
+        self._render()
+
+    def _load_cache(self) -> None:
+        raw = self._settings.value("widgets/career/cache", "")
+        if not raw:
+            return
+        try:
+            data = json.loads(str(raw))
+            self._data = [(str(name), int(count)) for name, count in data]
+            updated = str(self._settings.value("widgets/career/updated", ""))
+            self._updated.setText(self._format_updated(updated))
+            self._render()
+        except (TypeError, ValueError, json.JSONDecodeError):
+            self._data = []
+
+    @staticmethod
+    def _format_updated(value: str) -> str:
+        try:
+            moment = datetime.fromisoformat(value)
+            return f"Обновлено {moment:%d.%m %H:%M}"
+        except ValueError:
+            return "Последние данные"
+
+    def _refresh(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._updated.setText("Обновление…")
+        self._worker = _CareerWorker(self)
+        self._worker.ready.connect(self._apply)
+        self._worker.failed.connect(self._failed)
+        self._worker.finished.connect(self._worker_done)
+        self._worker.start()
+
+    def _worker_done(self) -> None:
+        self._worker = None
+
+    def _apply(self, data: list, updated: str) -> None:
+        self._data = [(str(name), int(count)) for name, count in data]
+        self._settings.setValue("widgets/career/cache", json.dumps(self._data))
+        self._settings.setValue("widgets/career/updated", updated)
+        self._updated.setText(self._format_updated(updated))
+        self._updated.setToolTip("")
+        self._render()
+
+    def _render(self) -> None:
+        self._list.clear()
+        if not self._data:
+            item = QListWidgetItem("Нет данных. Нажмите «Обновить».")
+            item.setForeground(QColor("#98A0AA"))
+            self._list.addItem(item)
+            return
+        ordered = sorted(
+            self._data,
+            key=lambda item: item[1],
+            reverse=self._mode == "need",
+        )[:10]
+        color = "#34D399" if self._mode == "need" else "#F87171"
+        for index, (name, count) in enumerate(ordered, 1):
+            item = QListWidgetItem(
+                f"{index:2d}.  {name}  ·  {count:,}".replace(",", " ")
+            )
+            item.setForeground(QColor(color))
+            item.setToolTip(f"{name}: {count:,} вакансий".replace(",", " "))
+            item.setSizeHint(QSize(0, 19))
+            self._list.addItem(item)
+
+    def _failed(self, message: str) -> None:
+        if self._data:
+            self._updated.setText("Нет соединения · последние данные")
+        else:
+            self._updated.setText("Нет данных API")
+            self._list.clear()
+            self._list.addItem("Не удалось загрузить рейтинг")
+        self._updated.setToolTip(message)
+        self._caption.setText("Источник: «Работа России» · повторите обновление")
 
 
 def create_widget(parent=None):

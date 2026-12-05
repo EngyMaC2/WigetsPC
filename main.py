@@ -663,7 +663,7 @@ class TextFetcher(QObject):
         super().__init__(parent)
         self._manager = QNetworkAccessManager(self)
 
-    def get(self, url: str, timeout_ms: int = 12000) -> None:
+    def get(self, url: str, timeout_ms: int = 12000, encoding: str = "utf-8") -> None:
         request = QNetworkRequest(QUrl(url))
         request.setRawHeader(
             b"User-Agent",
@@ -674,6 +674,7 @@ class TextFetcher(QObject):
             QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
         )
         reply = self._manager.get(request)
+        reply.setProperty("liquid_encoding", encoding)
         timer = QTimer(reply)
         timer.setSingleShot(True)
         timer.timeout.connect(reply.abort)
@@ -686,7 +687,8 @@ class TextFetcher(QObject):
                 self.failed.emit(reply.errorString())
                 return
             raw = bytes(reply.readAll())
-            self.text_ready.emit(raw.decode("utf-8", "replace"))
+            encoding = str(reply.property("liquid_encoding") or "utf-8")
+            self.text_ready.emit(raw.decode(encoding, "replace"))
         finally:
             reply.deleteLater()
 

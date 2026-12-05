@@ -115,12 +115,27 @@ README style table.
   visible until the next event-loop pass.
 - All timers use `QTimer` (1 s clock/system, 2 s temperature worker). No busy
   loops or sleeps in the GUI thread.
+- Live-data widgets keep a `QSettings` cache and show the last successful data
+  when a source fails. Sources: `cbr-xml-daily.ru` JSON + official CBR XML
+  (`cp1251`) for currency, `cbr.ru/hd_base/KeyRate/` for the key rate, CBR XLSX
+  for loan rates, Yandex Realty JSON-LD/offers for real estate, and
+  `opendata.trudvsem.ru` for the profession ranking. Do not replace them with
+  demo arrays; the user explicitly rejected static data.
+- `webclip` is Windows-only: it lists top-level windows, captures the selected
+  one with `PrintWindow(PW_RENDERFULLCONTENT)` via `pywin32`, and stores a crop
+  in `QSettings`. Keep the last successful frame because Windows often returns
+  black for a minimized window; the UI labels that state. Selection is done on
+  a captured image, not with a screen overlay.
+- Notes auto-installs `SpeechRecognition` + `PyAudio` in `_SpeechWorker` on the
+  first microphone click; keep this off the GUI thread.
 - Geometry, pin and open-widget list persist via `QSettings`; `ControlCenter`
   saves control geometry/pin too.
 
 ## Build
 
 `build.bat` runs PyInstaller with `--onefile --noconsole`, bundles `assets` and
-`widgets`, and adds hidden imports `wmi`, `pythoncom`, `win32com.client`.
+`widgets`, and adds hidden imports `wmi`, `pythoncom`, `win32com.client`,
+`win32gui`, `win32ui`, `win32process`, `openpyxl`, `speech_recognition`,
+`pyaudio`.
 `widgets_directory()` prefers an external `widgets/` folder next to the `.exe`
 when present, otherwise the bundled `sys._MEIPASS/widgets`.

@@ -27,6 +27,12 @@ pyinstaller ^
   --hidden-import wmi ^
   --hidden-import pythoncom ^
   --hidden-import win32com.client ^
+  --hidden-import win32gui ^
+  --hidden-import win32ui ^
+  --hidden-import win32process ^
+  --hidden-import openpyxl ^
+  --hidden-import speech_recognition ^
+  --hidden-import pyaudio ^
   main.py
 
 if errorlevel 1 (
