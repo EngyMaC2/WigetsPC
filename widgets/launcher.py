@@ -4,7 +4,7 @@ from liquid_api import LauncherWidget
 
 WIDGET_ID = "launcher"
 WIDGET_NAME = "Быстрый запуск"
-DEFAULT_SIZE = (360, 210)
+DEFAULT_SIZE = (360, 190)
 MIN_SIZE = (260, 120)
 
 

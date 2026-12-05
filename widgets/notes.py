@@ -1,0 +1,173 @@
+"""Быстрая заметка: сохранить мысль, продиктовать, отправить дальше."""
+
+import webbrowser
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import quote
+
+from liquid_api import GlassCard
+from PyQt6.QtCore import QSettings, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import (
+    QGridLayout,
+    QLabel,
+    QPushButton,
+    QTextEdit,
+)
+
+WIDGET_ID = "notes"
+WIDGET_NAME = "Быстрая заметка"
+DEFAULT_SIZE = (380, 360)
+MIN_SIZE = (300, 260)
+
+try:
+    import speech_recognition as sr
+except ImportError:
+    sr = None
+
+
+class _SpeechWorker(QThread):
+    recognized = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def run(self) -> None:
+        try:
+            recognizer = sr.Recognizer()
+            with sr.Microphone() as source:
+                audio = recognizer.listen(source, timeout=6, phrase_time_limit=20)
+            text = recognizer.recognize_google(audio, language="ru-RU")
+            self.recognized.emit(text)
+        except Exception as exc:  # noqa: BLE001 — микрофон/сеть могут быть недоступны
+            self.failed.emit(str(exc))
+
+
+class NotesWidget(GlassCard):
+    """Одна быстрая заметка с экспортом в письмо, напоминание или документ."""
+
+    def __init__(self, parent=None):
+        super().__init__("Быстрая заметка", parent)
+        self.body.setSpacing(6)
+        self._settings = QSettings("LiquidGlass", "Dashboard")
+        self._worker = None
+
+        self._editor = QTextEdit()
+        self._editor.setAcceptRichText(False)
+        self._editor.setPlaceholderText("Что нужно запомнить?")
+        self._editor.setPlainText(str(self._settings.value("widgets/notes/text", "")))
+        self._editor.setMinimumHeight(100)
+        self._editor.setStyleSheet(
+            "QTextEdit { background: rgba(255,255,255,0.04); "
+            "border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; "
+            "color: #FFFFFF; padding: 8px; font-size: 13px; }"
+            "QTextEdit:focus { border: 1px solid rgba(130,180,255,0.55); }"
+        )
+        self.body.addWidget(self._editor, 1)
+
+        actions = QGridLayout()
+        actions.setHorizontalSpacing(6)
+        actions.setVerticalSpacing(5)
+        self._mic_button = self._action_button("Голос")
+        self._mic_button.clicked.connect(self._dictate)
+        email_button = self._action_button("Письмо")
+        email_button.clicked.connect(self._make_email)
+        reminder_button = self._action_button("Напоминание")
+        reminder_button.clicked.connect(self._make_reminder)
+        document_button = self._action_button("Документ")
+        document_button.clicked.connect(self._make_document)
+        actions.addWidget(self._mic_button, 0, 0)
+        actions.addWidget(email_button, 0, 1)
+        actions.addWidget(reminder_button, 1, 0)
+        actions.addWidget(document_button, 1, 1)
+        self.body.addLayout(actions)
+
+        self._status = QLabel("Заметка сохраняется автоматически")
+        self._status.setObjectName("caption")
+        self._status.setWordWrap(True)
+        self.body.addWidget(self._status)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(500)
+        self._save_timer.timeout.connect(self._save)
+        self._editor.textChanged.connect(self._save_timer.start)
+
+    def _action_button(self, text: str) -> QPushButton:
+        button = QPushButton(text)
+        button.setObjectName("calendarNav")
+        button.setMinimumHeight(28)
+        return button
+
+    def _save(self) -> None:
+        self._settings.setValue("widgets/notes/text", self._editor.toPlainText())
+
+    def _dictate(self) -> None:
+        if sr is None:
+            self._status.setText(
+                "Для диктовки установите SpeechRecognition и PyAudio"
+            )
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._mic_button.setEnabled(False)
+        self._status.setText("Слушаю…")
+        self._worker = _SpeechWorker(self)
+        self._worker.recognized.connect(self._on_speech)
+        self._worker.failed.connect(self._on_speech_failed)
+        self._worker.finished.connect(lambda: self._mic_button.setEnabled(True))
+        self._worker.start()
+
+    def _on_speech(self, text: str) -> None:
+        prefix = "\n" if self._editor.toPlainText().strip() else ""
+        self._editor.setPlainText(self._editor.toPlainText() + prefix + text)
+        self._status.setText("Распознано и сохранено")
+
+    def _on_speech_failed(self, message: str) -> None:
+        self._status.setText("Не удалось распознать речь")
+        self._status.setToolTip(message)
+
+    def _note_text(self) -> str:
+        text = self._editor.toPlainText().strip()
+        return text or "Быстрая заметка"
+
+    def _make_email(self) -> None:
+        text = self._note_text()
+        subject = text.splitlines()[0][:80]
+        webbrowser.open(
+            "mailto:?subject=" + quote(subject) + "&body=" + quote(text)
+        )
+        self._status.setText("Открыто письмо с текстом заметки")
+
+    def _make_reminder(self) -> None:
+        text = self._note_text()
+        due = (datetime.now() + timedelta(days=1)).strftime("%Y%m%dT090000")
+        content = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Liquid Glass//Notes//RU\r\n"
+            "BEGIN:VEVENT\r\n"
+            f"UID:{datetime.now().timestamp()}@liquid-glass\r\n"
+            f"DTSTART:{due}\r\n"
+            f"SUMMARY:{text.splitlines()[0][:80]}\r\n"
+            f"DESCRIPTION:{text.replace(chr(10), ' ')[:500]}\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        path = self._export_file("reminder.ics", content)
+        self._status.setText(f"Напоминание: {path.name}")
+
+    def _make_document(self) -> None:
+        text = self._note_text()
+        path = self._export_file(
+            f"note-{datetime.now():%Y%m%d-%H%M%S}.md",
+            f"# Быстрая заметка\n\n{text}\n",
+        )
+        self._status.setText(f"Документ: {path.name}")
+
+    def _export_file(self, name: str, content: str) -> Path:
+        documents = Path.home() / "Documents"
+        folder = documents if documents.exists() else Path.home()
+        path = folder / name
+        path.write_text(content, encoding="utf-8")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        return path
+
+
+def create_widget(parent=None):
+    return NotesWidget(parent)

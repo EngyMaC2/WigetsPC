@@ -4,7 +4,7 @@ from liquid_api import SystemWidget
 
 WIDGET_ID = "system"
 WIDGET_NAME = "Система"
-DEFAULT_SIZE = (360, 270)
+DEFAULT_SIZE = (360, 250)
 MIN_SIZE = (180, 170)
 
 

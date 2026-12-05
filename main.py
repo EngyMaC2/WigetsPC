@@ -60,6 +60,7 @@ except ImportError:
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
+    QObject,
     QPoint,
     QPointF,
     QPropertyAnimation,
@@ -71,6 +72,7 @@ from PyQt6.QtCore import (
     Qt,
     QThread,
     QTimer,
+    QUrl,
     pyqtProperty,
     pyqtSignal,
 )
@@ -78,6 +80,7 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontMetrics,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -88,6 +91,7 @@ from PyQt6.QtGui import (
     QRegion,
     QRegularExpressionValidator,
 )
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -319,6 +323,39 @@ QLabel#bigValue {
     font-size: 40px;
     font-weight: 300;
 }
+QLabel#heroValue {
+    color: #FFFFFF;
+    font-size: 32px;
+    font-weight: 300;
+}
+QLabel#valueMedium {
+    color: #FFFFFF;
+    font-size: 22px;
+    font-weight: 300;
+}
+QLabel#heroUnit {
+    color: #98A0AA;
+    font-size: 12px;
+}
+QLabel#dataValue {
+    color: #FFFFFF;
+    font-size: 14px;
+    font-weight: 600;
+}
+QLabel#dataCaption {
+    color: #98A0AA;
+    font-size: 11px;
+}
+QLabel#positive {
+    color: #34D399;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#negative {
+    color: #F87171;
+    font-size: 12px;
+    font-weight: 600;
+}
 QLabel#metricName {
     color: #C8CFD8;
     font-size: 13px;
@@ -460,6 +497,22 @@ QPushButton#calendarNav:hover,
 QPushButton#calendarClock:hover {
     background-color: rgba(255, 255, 255, 0.12);
 }
+QPushButton#careerChip {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    color: #C8CFD8;
+    font-size: 11px;
+    padding: 5px 8px;
+}
+QPushButton#careerChip:hover {
+    background-color: rgba(255, 255, 255, 0.13);
+}
+QPushButton#careerChip:checked {
+    background-color: rgba(140, 194, 255, 0.24);
+    border: 1px solid rgba(140, 194, 255, 0.65);
+    color: #FFFFFF;
+}
 QPushButton#calendarDay {
     background: transparent;
     border: none;
@@ -594,6 +647,199 @@ def format_money(value: float) -> str:
     """Форматирует сумму в рублях: 12345.6 -> '12 345,60 ₽'."""
     formatted = f"{value:,.2f}".replace(",", " ").replace(".", ",")
     return f"{formatted} ₽"
+
+
+class TextFetcher(QObject):
+    """Асинхронно скачивает текст по URL через QtNetwork.
+
+    Сетевые виджеты не должны блокировать GUI-поток: QNetworkAccessManager
+    отдаёт ответ через сигнал, а таймаут защищает от «зависшего» запроса.
+    """
+
+    text_ready = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self._manager = QNetworkAccessManager(self)
+
+    def get(self, url: str, timeout_ms: int = 12000) -> None:
+        request = QNetworkRequest(QUrl(url))
+        request.setRawHeader(
+            b"User-Agent",
+            b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) LiquidGlassWidgets/1.0",
+        )
+        request.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
+        )
+        reply = self._manager.get(request)
+        timer = QTimer(reply)
+        timer.setSingleShot(True)
+        timer.timeout.connect(reply.abort)
+        timer.start(max(1000, timeout_ms))
+        reply.finished.connect(lambda: self._finish(reply))
+
+    def _finish(self, reply: QNetworkReply) -> None:
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                self.failed.emit(reply.errorString())
+                return
+            raw = bytes(reply.readAll())
+            self.text_ready.emit(raw.decode("utf-8", "replace"))
+        finally:
+            reply.deleteLater()
+
+
+class MiniChart(QWidget):
+    """Компактный график без внешних зависимостей.
+
+    Поддерживает одну или две линии, пунктирный прогноз, подписи по краям и
+    лёгкую заливку под первой линией. Высота тянется, поэтому график не
+    обрезается при изменении размера карточки.
+    """
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._series: list[dict] = []
+        self._labels: list[str] = []
+        self._show_legend = False
+        self._muted = QColor("#98A0AA")
+        self._grid = QColor(255, 255, 255, 22)
+        self.setMinimumHeight(72)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_theme(self, theme: Theme) -> None:
+        self._muted = QColor(theme.muted)
+        self.update()
+
+    def set_series(
+        self,
+        series: list[dict],
+        labels: list[str] | None = None,
+        show_legend: bool = False,
+    ) -> None:
+        self._series = series
+        self._labels = list(labels or [])
+        self._show_legend = show_legend
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if not self._series:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(2, 4, -2, -2)
+        legend_h = 16.0 if getattr(self, "_show_legend", False) else 0.0
+        plot = rect.adjusted(0, legend_h, 0, -18)
+        if plot.width() <= 4 or plot.height() <= 4:
+            return
+
+        values = [value for series in self._series for value in series["values"]]
+        if not values:
+            return
+        low, high = min(values), max(values)
+        if abs(high - low) < 1e-9:
+            high += 1.0
+            low -= 1.0
+        padding = (high - low) * 0.12
+        low -= padding
+        high += padding
+
+        # Горизонтальная сетка: 4 линии, без «тяжёлых» осей Qt.
+        painter.setPen(QPen(self._grid, 1))
+        for index in range(4):
+            y = plot.top() + plot.height() * index / 3
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+
+        count = max(len(series["values"]) for series in self._series)
+        count = max(count, 2)
+
+        def point(series_index: int, value_index: int, value: float) -> QPointF:
+            x = plot.left() + plot.width() * value_index / (count - 1)
+            y = plot.bottom() - plot.height() * (value - low) / (high - low)
+            return QPointF(x, y)
+
+        for series in self._series:
+            values = series["values"]
+            if not values:
+                continue
+            color = QColor(series["color"])
+            path = QPainterPath()
+            points = [point(0, index, value) for index, value in enumerate(values)]
+            path.moveTo(points[0])
+            for item in points[1:]:
+                path.lineTo(item)
+
+            if series.get("fill") and len(points) > 1:
+                area = QPainterPath(path)
+                area.lineTo(points[-1].x(), plot.bottom())
+                area.lineTo(points[0].x(), plot.bottom())
+                area.closeSubpath()
+                top_color = QColor(color)
+                top_color.setAlpha(60)
+                bottom_color = QColor(color)
+                bottom_color.setAlpha(0)
+                gradient = QLinearGradient(0, plot.top(), 0, plot.bottom())
+                gradient.setColorAt(0.0, top_color)
+                gradient.setColorAt(1.0, bottom_color)
+                painter.fillPath(area, gradient)
+
+            pen = QPen(color, 2.0)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            if series.get("dashed"):
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+
+            painter.setPen(QPen(color, 1.5))
+            painter.setBrush(color)
+            painter.drawEllipse(points[-1], 2.5, 2.5)
+
+        if self._labels:
+            painter.setPen(self._muted)
+            font = QFont(self.font())
+            font.setPixelSize(9)
+            painter.setFont(font)
+            label_count = min(len(self._labels), count)
+            for index in range(label_count):
+                if label_count > 4 and index not in (0, label_count - 1):
+                    continue
+                x = plot.left() + plot.width() * index / max(1, count - 1)
+                text = self._labels[index]
+                if index == 0:
+                    label_rect = QRectF(plot.left(), plot.bottom() + 2, 80, 14)
+                    alignment = Qt.AlignmentFlag.AlignLeft
+                elif index == label_count - 1:
+                    label_rect = QRectF(plot.right() - 80, plot.bottom() + 2, 80, 14)
+                    alignment = Qt.AlignmentFlag.AlignRight
+                else:
+                    label_rect = QRectF(x - 40, plot.bottom() + 2, 80, 14)
+                    alignment = Qt.AlignmentFlag.AlignHCenter
+                painter.drawText(
+                    label_rect,
+                    alignment | Qt.AlignmentFlag.AlignTop,
+                    text,
+                )
+
+        if getattr(self, "_show_legend", False):
+            x = plot.left()
+            painter.setFont(QFont(self.font()))
+            for series in self._series:
+                color = QColor(series["color"])
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                painter.drawEllipse(QPointF(x + 3, rect.top() + 6), 3, 3)
+                painter.setPen(self._muted)
+                text = series.get("label", "")
+                painter.drawText(
+                    QRectF(x + 10, rect.top(), 90, 14),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    text,
+                )
+                x += 20 + painter.fontMetrics().horizontalAdvance(text)
 
 
 def resource_path(relative_path: str) -> str:
@@ -1595,6 +1841,7 @@ class CardHeader(QWidget):
         super().__init__(card)
         self._card = card
         self._drag_offset: QPoint | None = None
+        self._full_title = title.upper()
         self.setFixedHeight(30)
 
         layout = QHBoxLayout(self)
@@ -1602,10 +1849,15 @@ class CardHeader(QWidget):
         layout.setSpacing(6)
         self._layout = layout
 
-        self.title_label = QLabel(title.upper())
+        self.title_label = QLabel(self._full_title)
         self.title_label.setObjectName("cardTitle")
-        layout.addWidget(self.title_label)
-        layout.addStretch(1)
+        self.title_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.title_label.setMinimumWidth(0)
+        self.title_label.setToolTip(self._full_title)
+        layout.addWidget(self.title_label, 1)
+        layout.addStretch(0)
 
         self.pin_button = HeaderButton("pin", "Закрепить поверх окон")
         self.pin_button.setCheckable(True)
@@ -1621,6 +1873,24 @@ class CardHeader(QWidget):
         self._layout.setSpacing(max(2, round(6 * scale)))
         self.pin_button.apply_scale(scale)
         self.close_button.apply_scale(scale)
+        self._update_title()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_title()
+
+    def _update_title(self) -> None:
+        available = self.title_label.width()
+        if available <= 0:
+            return
+        metrics = QFontMetrics(self.title_label.font())
+        self.title_label.setText(
+            metrics.elidedText(
+                self._full_title,
+                Qt.TextElideMode.ElideRight,
+                available,
+            )
+        )
 
     def set_pinned(self, pinned: bool) -> None:
         self.pin_button.blockSignals(True)
@@ -2723,6 +2993,8 @@ class WidgetPlugin:
     min_size: tuple[int, int]
     factory: object
     source: str = ""
+    chrome: bool = True
+    anchor: str = ""
 
 
 class WidgetWindow(QWidget):
@@ -2764,6 +3036,9 @@ class WidgetWindow(QWidget):
 
         self.card = plugin.factory()
         self.card.set_theme(self._theme)
+        if not plugin.chrome:
+            self.card.header.hide()
+            self._root.setContentsMargins(8, 8, 8, 8)
         self._root.addWidget(self.card)
 
         min_width, min_height = plugin.min_size
@@ -2820,8 +3095,10 @@ class WidgetWindow(QWidget):
 
     def set_pinned(self, pinned: bool, save: bool = True) -> None:
         pinned = bool(pinned)
+        header = getattr(self.card, "header", None)
         if self._pinned == pinned:
-            self.card.header.set_pinned(pinned)
+            if header is not None:
+                header.set_pinned(pinned)
             return
         self._pinned = pinned
         geometry = self.geometry()
@@ -2833,7 +3110,8 @@ class WidgetWindow(QWidget):
         if was_visible:
             self.show()
             self.setGeometry(geometry)
-        self.card.header.set_pinned(pinned)
+        if header is not None:
+            header.set_pinned(pinned)
         if pinned and was_visible:
             self.raise_()
         if save:
@@ -2847,7 +3125,9 @@ class WidgetWindow(QWidget):
             self._blur_hwnd = hwnd
             enable_native_blur(self)
         self._apply_scale()
-        self.card.header.set_pinned(self._pinned)
+        header = getattr(self.card, "header", None)
+        if header is not None:
+            header.set_pinned(self._pinned)
         if self._pinned:
             self.raise_()
 
@@ -3384,6 +3664,8 @@ class PluginManager:
                     min_size=min_size,
                     factory=factory,
                     source=str(path),
+                    chrome=bool(getattr(module, "WIDGET_CHROME", True)),
+                    anchor=str(getattr(module, "WIDGET_ANCHOR", "")),
                 )
             except Exception as exc:  # noqa: BLE001 — плагин не должен ронять приложение
                 self.errors.append((path.name, str(exc)))
@@ -3473,6 +3755,10 @@ class WidgetManager:
         index = list(self.plugins).index(plugin.id)
         width = plugin.default_size[0] + WidgetWindow.SHADOW_MARGIN * 2
         height = plugin.default_size[1] + WidgetWindow.SHADOW_MARGIN * 2
+        if plugin.anchor == "top-center":
+            x = area.center().x() - width // 2
+            y = area.top() + 10
+            return QRect(x, y, width, height)
         column = index % 2
         row = index // 2
         x = area.left() + 40 + column * (width + 24)
@@ -3727,10 +4013,20 @@ class ControlCenter(QWidget):
         self.card.body.addWidget(self.autostart)
 
         self.list_widget = QWidget()
+        self.list_widget.setObjectName("widgetList")
         self.list_layout = QVBoxLayout(self.list_widget)
         self.list_layout.setContentsMargins(0, 4, 0, 4)
         self.list_layout.setSpacing(6)
-        self.card.body.addWidget(self.list_widget)
+        self.list_scroll = QScrollArea()
+        self.list_scroll.setWidgetResizable(True)
+        self.list_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.list_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.list_scroll.setWidget(self.list_widget)
+        self.list_scroll.setMinimumHeight(150)
+        self.list_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.card.body.addWidget(self.list_scroll, 1)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("caption")
@@ -3876,8 +4172,10 @@ class ControlCenter(QWidget):
 
     def set_pinned(self, pinned: bool) -> None:
         pinned = bool(pinned)
+        header = getattr(self.card, "header", None)
         if self._pinned == pinned:
-            self.card.header.set_pinned(pinned)
+            if header is not None:
+                header.set_pinned(pinned)
             return
         self._pinned = pinned
         geometry = self.geometry()
@@ -3889,7 +4187,8 @@ class ControlCenter(QWidget):
         if was_visible:
             self.show()
             self.setGeometry(geometry)
-        self.card.header.set_pinned(pinned)
+        if header is not None:
+            header.set_pinned(pinned)
         if pinned and was_visible:
             self.raise_()
         self._manager.save_control_pinned(pinned)
