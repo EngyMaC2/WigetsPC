@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QLabel
 WIDGET_ID = "my_widget"
 WIDGET_NAME = "Мой виджет"
 DEFAULT_SIZE = (360, 220)
-MIN_SIZE = (300, 180)
+MIN_SIZE = (220, 140)
 
 
 class MyWidget(GlassCard):

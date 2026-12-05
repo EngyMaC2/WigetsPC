@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import calendar as calendar_module
 import contextlib
 import ctypes
 import importlib.util
@@ -260,7 +261,7 @@ QLabel#secondsLabel {
 }
 QLabel#dateLabel {
     color: #C8CFD8;
-    font-size: 15px;
+    font-size: 17px;
 }
 QLabel#bigValue {
     color: #FFFFFF;
@@ -384,6 +385,51 @@ QScrollBar::add-page:horizontal,
 QScrollBar::sub-page:horizontal {
     background: transparent;
 }
+
+QLabel#calendarTitle {
+    color: #FFFFFF;
+    font-size: 17px;
+    font-weight: 600;
+}
+QLabel#calendarWeekday {
+    color: #98A0AA;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#calendarNav,
+QPushButton#calendarClock {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    color: #E6E8EB;
+    font-size: 12px;
+    padding: 3px 8px;
+}
+QPushButton#calendarNav:hover,
+QPushButton#calendarClock:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+QPushButton#calendarDay {
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: #E6E8EB;
+    font-size: 12px;
+    padding: 0px;
+    min-width: 0px;
+    min-height: 0px;
+}
+QPushButton#calendarDay:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+QPushButton#calendarDay[selected="true"] {
+    background-color: rgba(140, 194, 255, 0.28);
+}
+QPushButton#calendarDay[today="true"] {
+    color: #8CC2FF;
+    font-weight: 700;
+    border: 1px solid rgba(140, 194, 255, 0.75);
+}
 """
 
 # Базовый размер окна, от которого считается коэффициент масштабирования.
@@ -429,6 +475,7 @@ def theme_stylesheet(scale: float, theme: Theme) -> str:
         "rgba(255, 255, 255, 0.10)": theme.input_border,
         "rgba(130, 180, 255, 0.65)": theme.accent_border,
         "rgba(120, 180, 255, 0.45)": theme.accent_border,
+        "#8CC2FF": theme.accent,
     }
     for source, target in replacements.items():
         qss = qss.replace(source, target)
@@ -622,10 +669,10 @@ def _apply_acrylic(window: QWidget, hwnd: int) -> bool:
     ]
     user32.SetWindowCompositionAttribute.restype = ctypes.c_int
 
-    # GradientColor задаётся в формате ABGR (0xAABBGGRR):
-    # alpha 0x30 (~19%) и тёмный тон 0x141418 дают лёгкое матовое затемнение,
-    # но не превращают окно в чёрный прямоугольник: рабочий стол просвечивает.
-    policy = _AccentPolicy(4, 2, 0x30141418, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
+    # GradientColor задаётся в формате ABGR (0xAABBGGRR). Нулевая альфа и
+    # ACCENT_ENABLE_BLURBEHIND дают только размытие без тёмного прямоугольника
+    # вокруг карточки; сам тёмный тон рисует GlassCard.
+    policy = _AccentPolicy(3, 2, 0x00000000, 0)  # ACCENT_ENABLE_BLURBEHIND
     data = _WindowCompositionAttributeData(
         19,  # WCA_ACCENT_POLICY
         ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p),
@@ -1662,8 +1709,27 @@ class SettingsPopup(QFrame):
 # Карточки дашборда
 # ---------------------------------------------------------------------------
 
+class ClickableFrame(QFrame):
+    """Прозрачная область карточки, реагирующая на клик."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class ClockWidget(GlassCard):
-    """Часы и дата. Таймер на 1000 мс, без циклов и нагрузки."""
+    """Часы и дата; по клику карточка превращается в календарь месяца."""
 
     WEEKDAYS = (
         "Понедельник",
@@ -1688,11 +1754,35 @@ class ClockWidget(GlassCard):
         "ноября",
         "декабря",
     )
+    MONTHS_NOMINATIVE = (
+        "Январь",
+        "Февраль",
+        "Март",
+        "Апрель",
+        "Май",
+        "Июнь",
+        "Июль",
+        "Август",
+        "Сентябрь",
+        "Октябрь",
+        "Ноябрь",
+        "Декабрь",
+    )
+    WEEKDAY_SHORT = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__("Часы и дата", parent)
 
-        self.body.addStretch(1)
+        self._calendar_month = datetime.now().replace(day=1)
+        self._selected_day: datetime | None = None
+
+        # Страница часов: клик по любой точке открывает календарь.
+        self._clock_page = ClickableFrame()
+        self._clock_page.setToolTip("Нажмите, чтобы открыть календарь")
+        clock_layout = QVBoxLayout(self._clock_page)
+        clock_layout.setContentsMargins(0, 0, 0, 0)
+        clock_layout.setSpacing(4)
+        clock_layout.addStretch(1)
 
         time_row = QHBoxLayout()
         time_row.setSpacing(6)
@@ -1705,14 +1795,63 @@ class ClockWidget(GlassCard):
         time_row.addWidget(self._time)
         time_row.addWidget(self._seconds, 0, Qt.AlignmentFlag.AlignBottom)
         time_row.addStretch(1)
-        self.body.addLayout(time_row)
+        clock_layout.addLayout(time_row)
 
         self._date = QLabel("")
         self._date.setObjectName("dateLabel")
         self._date.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.body.addWidget(self._date)
+        clock_layout.addWidget(self._date)
+        clock_layout.addStretch(1)
 
-        self.body.addStretch(1)
+        # Метки не перехватывают мышь: клик доходит до ClickableFrame.
+        for label in (self._time, self._seconds, self._date):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self.body.addWidget(self._clock_page, 1)
+
+        # Страница календаря.
+        self._calendar_page = QWidget()
+        calendar_layout = QVBoxLayout(self._calendar_page)
+        calendar_layout.setContentsMargins(0, 0, 0, 0)
+        calendar_layout.setSpacing(6)
+
+        nav = QHBoxLayout()
+        nav.setSpacing(6)
+        self._prev_button = QPushButton("‹")
+        self._prev_button.setObjectName("calendarNav")
+        self._prev_button.setToolTip("Предыдущий месяц")
+        self._prev_button.clicked.connect(lambda: self._shift_month(-1))
+        self._calendar_title = QLabel("")
+        self._calendar_title.setObjectName("calendarTitle")
+        self._calendar_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._next_button = QPushButton("›")
+        self._next_button.setObjectName("calendarNav")
+        self._next_button.setToolTip("Следующий месяц")
+        self._next_button.clicked.connect(lambda: self._shift_month(1))
+        self._clock_button = QPushButton("Часы")
+        self._clock_button.setObjectName("calendarClock")
+        self._clock_button.setToolTip("Вернуться к часам")
+        self._clock_button.clicked.connect(self._show_clock)
+        nav.addWidget(self._prev_button)
+        nav.addWidget(self._calendar_title, 1)
+        nav.addWidget(self._next_button)
+        nav.addWidget(self._clock_button)
+        calendar_layout.addLayout(nav)
+
+        self._calendar_grid = QGridLayout()
+        self._calendar_grid.setContentsMargins(0, 0, 0, 0)
+        self._calendar_grid.setHorizontalSpacing(3)
+        self._calendar_grid.setVerticalSpacing(2)
+        for column in range(7):
+            self._calendar_grid.setColumnStretch(column, 1)
+        for row in range(7):
+            self._calendar_grid.setRowStretch(row, 1)
+        calendar_layout.addLayout(self._calendar_grid, 1)
+
+        self._clock_page.clicked.connect(self._show_calendar)
+        self.body.addWidget(self._calendar_page, 1)
+        self._calendar_page.hide()
+        self._build_calendar()
 
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -1720,6 +1859,78 @@ class ClockWidget(GlassCard):
         self._update_time()
         # Первый тик выравниваем по границе секунды, чтобы не «прыгали» секунды.
         QTimer.singleShot(1000 - datetime.now().microsecond // 1000, self._timer.start)
+
+    def _show_calendar(self) -> None:
+        self._build_calendar()
+        self._clock_page.hide()
+        self._calendar_page.show()
+
+    def _show_clock(self) -> None:
+        self._calendar_page.hide()
+        self._clock_page.show()
+
+    def _shift_month(self, delta: int) -> None:
+        month = self._calendar_month.month - 1 + delta
+        year = self._calendar_month.year + month // 12
+        month = month % 12 + 1
+        self._calendar_month = datetime(year, month, 1)
+        self._build_calendar()
+
+    def _select_day(self, day: int) -> None:
+        self._selected_day = datetime(
+            self._calendar_month.year, self._calendar_month.month, day
+        )
+        self._build_calendar()
+
+    def _build_calendar(self) -> None:
+        while self._calendar_grid.count():
+            item = self._calendar_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                # Убираем сразу: deleteLater оставлял старые кнопки видимыми
+                # поверх новых до следующего прохода цикла событий.
+                widget.setParent(None)
+                widget.deleteLater()
+
+        year = self._calendar_month.year
+        month = self._calendar_month.month
+        title = f"{self.MONTHS_NOMINATIVE[month - 1]} {year}"
+        self._calendar_title.setText(title)
+
+        for column, name in enumerate(self.WEEKDAY_SHORT):
+            label = QLabel(name)
+            label.setObjectName("calendarWeekday")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._calendar_grid.addWidget(label, 0, column)
+
+        weeks = calendar_module.Calendar(firstweekday=0).monthdayscalendar(year, month)
+        today = datetime.now()
+        for row in range(6):
+            week = weeks[row] if row < len(weeks) else [0] * 7
+            for column, day in enumerate(week):
+                if day == 0:
+                    empty = QLabel("")
+                    empty.setObjectName("calendarEmpty")
+                    self._calendar_grid.addWidget(empty, row + 1, column)
+                    continue
+                button = QPushButton(str(day))
+                button.setObjectName("calendarDay")
+                button.setMinimumSize(0, 0)
+                button.setSizePolicy(
+                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+                )
+                is_today = (today.year, today.month, today.day) == (year, month, day)
+                button.setProperty("today", is_today)
+                button.setProperty(
+                    "selected",
+                    self._selected_day is not None
+                    and (self._selected_day.year, self._selected_day.month, self._selected_day.day)
+                    == (year, month, day),
+                )
+                button.clicked.connect(
+                    lambda checked=False, d=day: self._select_day(d)
+                )
+                self._calendar_grid.addWidget(button, row + 1, column)
 
     def set_time_font(self, px: int) -> None:
         """Крупное время масштабируется от размера окна, а не от карточки.
@@ -1740,6 +1951,11 @@ class ClockWidget(GlassCard):
         """Подбирает размер времени под текущий размер отдельного окна часов."""
         px = int(min(self.width() * 0.24, self.height() * 0.46))
         self.set_time_font(max(24, min(180, px)))
+
+    def apply_scale(self, scale: float) -> None:
+        super().apply_scale(scale)
+        self._calendar_grid.setHorizontalSpacing(max(1, round(3 * scale)))
+        self._calendar_grid.setVerticalSpacing(max(1, round(2 * scale)))
 
     def _update_time(self) -> None:
         now = datetime.now()
@@ -2302,7 +2518,11 @@ class WidgetWindow(QWidget):
         self._blur_applied = False
 
         self.setWindowTitle(plugin.name)
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
@@ -3234,7 +3454,11 @@ class ControlCenter(QWidget):
         self._checks: dict[str, GlassCheckBox] = {}
 
         self.setWindowTitle("Liquid Glass — меню виджетов")
-        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         if self._pinned:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
@@ -3553,8 +3777,11 @@ def main() -> int:
 
     manager.control = ControlCenter(manager)
     manager.control.set_theme(manager.theme)
-    manager.control.show()
     manager.restore_open_widgets()
+    # Меню — не фон интерфейса: при наличии трея оно открывается по клику
+    # на иконку, а не висит отдельным окном поверх рабочего стола.
+    if not manager.tray_available:
+        manager.control.show()
 
     return app.exec()
 

@@ -47,24 +47,32 @@ Useful checks:
   fallback), pins it and closes/hides it. `HeaderButton` draws vector glyphs.
 - `WidgetWindow(QWidget)` wraps one plugin card in a transparent 18 px margin,
   owns eight `ResizeHandle`s, persists geometry/pin state and re-applies blur.
+  It uses `FramelessWindowHint | Tool | NoDropShadowWindowHint`; the native
+  window shadow would otherwise look like a rectangular back window.
 - `PluginManager` imports every non-underscore `.py` in `widgets/`. A plugin
   exposes `WIDGET_ID`, `WIDGET_NAME`, `DEFAULT_SIZE`, `MIN_SIZE`, and
   `create_widget(parent=None)`. Plugins import shared classes from
   `liquid_api` (an alias for the running `main` module).
 - `WidgetManager` owns plugin registry, open windows, `QSettings`, themes,
   tray, hide/show/quit and reload. `ControlCenter` is the glass menu with
-  checkboxes, theme combo, autostart, New/Refresh/Folder/Tray/Quit.
+  checkboxes, theme combo, autostart, New/Refresh/Folder/Tray/Quit. At startup
+  it stays hidden when a tray is available and opens from the tray icon, so it
+  is not a permanent background window.
 - `MainDashboard`, `TitleBar` and `SettingsPopup` remain as legacy code for
   compatibility; the running app uses `ControlCenter` and `WidgetWindow`.
 - Do not reintroduce `QScrollArea` in the widget path. If a card is too small,
-  the user resizes it; content scales down to the plugin `MIN_SIZE`.
+  the user resizes it; content scales down to the plugin `MIN_SIZE`. Minimums
+  follow content hints (clock 240×160, finance 270×300, launcher 260×120,
+  system 180×170, temperature 230×110).
 
 ## Windows specifics
 
-- `enable_native_blur()` uses `SetWindowCompositionAttribute` with a dark
-  acrylic tint and then Windows 11 Mica/Acrylic via `DwmSetWindowAttribute`.
-  Win10 gets a window mask for rounded corners. Blur is re-applied whenever
-  `setWindowFlag()` recreates the native window.
+- `enable_native_blur()` uses `SetWindowCompositionAttribute` with
+  `ACCENT_ENABLE_BLURBEHIND` and a fully transparent gradient color, so the
+  whole top-level is blurred but not tinted; the tint comes only from
+  `GlassCard`. It then falls back to Windows 11 Mica/Acrylic via
+  `DwmSetWindowAttribute`. Win10 gets a window mask for rounded corners. Blur
+  is re-applied whenever `setWindowFlag()` recreates the native window.
 - WMI temperature: `MSAcpi_ThermalZoneTemperature` is tenths of Kelvin, so
   `t / 10 - 273.15`; fallback is `psutil` sensors and OpenHardwareMonitor, then
   `N/A`. Poll in `TemperatureWorker`, never on the GUI thread.
@@ -83,6 +91,11 @@ Useful checks:
   a subtle top sheen. Keep enough opacity for white text over bright wallpaper.
 - `hoverProgress` animation is 200 ms; child Enter/Leave events are filtered to
   avoid flicker.
+- `ClockWidget` has two pages in one card: the clock page is a `ClickableFrame`
+  and opens a month grid; the calendar page has prev/next month, today
+  highlight, selected day and a `Часы` button to return. Rebuild the grid with
+  `setParent(None)` before `deleteLater()`, otherwise old day buttons remain
+  visible until the next event-loop pass.
 - All timers use `QTimer` (1 s clock/system, 2 s temperature worker). No busy
   loops or sleeps in the GUI thread.
 - Geometry, pin and open-widget list persist via `QSettings`; `ControlCenter`
