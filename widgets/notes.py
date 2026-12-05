@@ -161,6 +161,14 @@ class NotesWidget(GlassCard):
         self._status.setText("Не удалось распознать речь")
         self._status.setToolTip(message)
 
+    def stop(self) -> None:
+        """Не даём QThread остаться живым при закрытии виджета."""
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            worker.wait(3000)
+        self._worker = None
+
     def _note_text(self) -> str:
         text = self._editor.toPlainText().strip()
         return text or "Быстрая заметка"

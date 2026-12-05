@@ -3,7 +3,7 @@
 import json
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 
 from liquid_api import GlassCard
@@ -56,6 +56,14 @@ class _CareerWorker(QThread):
     ready = pyqtSignal(list, str)
     failed = pyqtSignal(str)
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancelled = False
+
+    def stop(self) -> None:
+        self._cancelled = True
+        self.requestInterruption()
+
     def run(self) -> None:
         result: list[tuple[str, int]] = []
         last_error = ""
@@ -68,13 +76,25 @@ class _CareerWorker(QThread):
             return profession, int(payload.get("meta", {}).get("total", 0))
 
         # 20 запросов параллельно: последовательный обход занимал десятки секунд.
-        with ThreadPoolExecutor(max_workers=20) as pool:
-            futures = [pool.submit(fetch, name) for name in PROFESSIONS]
-            for future in as_completed(futures):
-                try:
-                    result.append(future.result())
-                except Exception as exc:  # noqa: BLE001 — один запрос не ломает рейтинг
-                    last_error = str(exc)
+        # wait(timeout=...) позволяет быстро выйти из цикла при закрытии виджета,
+        # не дожидаясь всех сетевых таймаутов.
+        pool = ThreadPoolExecutor(max_workers=20)
+        futures = [pool.submit(fetch, name) for name in PROFESSIONS]
+        pending = set(futures)
+        try:
+            while pending and not self._cancelled:
+                done, pending = wait(
+                    pending, timeout=0.2, return_when=FIRST_COMPLETED
+                )
+                for future in done:
+                    try:
+                        result.append(future.result())
+                    except Exception as exc:  # noqa: BLE001 — один запрос не ломает рейтинг
+                        last_error = str(exc)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if self._cancelled:
+            return
         if len(result) < 5:
             self.failed.emit(last_error or "API не вернул данные")
             return
@@ -200,6 +220,13 @@ class CareerWidget(GlassCard):
         self._worker.start()
 
     def _worker_done(self) -> None:
+        self._worker = None
+
+    def stop(self) -> None:
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            worker.wait(3000)
         self._worker = None
 
     def _apply(self, data: list, updated: str) -> None:

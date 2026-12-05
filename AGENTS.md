@@ -116,6 +116,12 @@ README style table.
 - All periodic UI updates use `QTimer` (1 s clock/system, 2 s temperature
   worker). The only capture loop is `webclip`'s `_CaptureWorker` QThread; it
   sleeps 30 ms between frames and never blocks the GUI thread.
+- Currency has two pages: rates and converter (`⇄`). Converter rates are CBR
+  RUB-per-unit values including `RUB=1`; default direction is RUB → KZT.
+- Every widget that owns a QThread must expose `stop()` and wait for it:
+  `WidgetWindow.closeEvent` calls `card.stop()` before `deleteLater()`. Career
+  cancels its executor with `wait(timeout=...)`; loans uses `TextFetcher`
+  instead of a QThread.
 - Live-data widgets keep a `QSettings` cache and show the last successful data
   when a source fails. Sources: `cbr-xml-daily.ru` JSON + official CBR XML
   (`cp1251`) for currency, `cbr.ru/hd_base/KeyRate/` for the key rate, CBR XLSX

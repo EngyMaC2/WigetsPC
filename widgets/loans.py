@@ -2,13 +2,10 @@
 
 import json
 import re
-import subprocess
-import sys
-import urllib.request
 from io import BytesIO
 
-from liquid_api import GlassCard, MiniChart
-from PyQt6.QtCore import QSettings, QThread, QTimer, pyqtSignal
+from liquid_api import GlassCard, MiniChart, TextFetcher
+from PyQt6.QtCore import QSettings, QTimer
 from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton
 
 WIDGET_ID = "loans"
@@ -17,88 +14,12 @@ DEFAULT_SIZE = (400, 320)
 MIN_SIZE = (300, 240)
 
 LOANS_URL = "https://www.cbr.ru/vfs/statistics/pdko/int_rat/loans_ind_new.xlsx"
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LiquidGlassWidgets/1.0"
 MONTHS = {
     "Январь": "Янв", "Февраль": "Фев", "Март": "Мар", "Апрель": "Апр",
     "Май": "Май", "Июнь": "Июн", "Июль": "Июл", "Август": "Авг",
     "Сентябрь": "Сен", "Октябрь": "Окт", "Ноябрь": "Ноя", "Декабрь": "Дек",
 }
 MONTH_RE = re.compile(r"^(" + "|".join(MONTHS) + r")\s+\d{4}$")
-
-
-class _LoansWorker(QThread):
-    ready = pyqtSignal(list, str)
-    failed = pyqtSignal(str)
-
-    def run(self) -> None:
-        try:
-            try:
-                from openpyxl import load_workbook
-            except ImportError:
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "pip",
-                        "install",
-                        "--disable-pip-version-check",
-                        "openpyxl",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    check=False,
-                )
-                if result.returncode != 0:
-                    raise RuntimeError("Не удалось установить openpyxl") from None
-                from openpyxl import load_workbook
-
-            request = urllib.request.Request(
-                LOANS_URL, headers={"User-Agent": USER_AGENT}
-            )
-            with urllib.request.urlopen(request, timeout=25) as response:
-                payload = response.read()
-            workbook = load_workbook(
-                BytesIO(payload), data_only=True, read_only=True
-            )
-            try:
-                sheet = workbook["ставки_руб"]
-                rows = list(sheet.iter_rows(values_only=True))
-            finally:
-                workbook.close()
-
-            all_col = None
-            auto_col = None
-            for row in rows[:12]:
-                for index, value in enumerate(row):
-                    header = str(value or "").strip().lower()
-                    if "все виды кредитов" in header:
-                        all_col = index
-                    if "автокредиты" in header:
-                        auto_col = index
-            if all_col is None or auto_col is None:
-                raise ValueError("columns not found")
-
-            data = []
-            for row in rows:
-                month = row[0]
-                if not isinstance(month, str) or MONTH_RE.match(month.strip()) is None:
-                    continue
-                all_value = row[all_col] if all_col < len(row) else None
-                auto_value = row[auto_col] if auto_col < len(row) else None
-                if not isinstance(all_value, (int, float)):
-                    continue
-                if not isinstance(auto_value, (int, float)):
-                    continue
-                month_name = month.strip().split()[0]
-                data.append(
-                    (MONTHS[month_name], float(all_value), float(auto_value), month.strip())
-                )
-            if len(data) < 2:
-                raise ValueError("not enough rows")
-            self.ready.emit(data[-12:], data[-1][3])
-        except Exception as exc:  # noqa: BLE001 — сеть/формат XLSX могут меняться
-            self.failed.emit(str(exc))
 
 
 class LoansWidget(GlassCard):
@@ -108,8 +29,8 @@ class LoansWidget(GlassCard):
         super().__init__("Ставки по кредитам", parent)
         self.body.setSpacing(7)
         self._settings = QSettings("LiquidGlass", "Dashboard")
-        self._worker = None
         self._data: list[tuple[str, float, float, str]] = []
+        self._loading = False
 
         top = QHBoxLayout()
         top.setSpacing(6)
@@ -156,6 +77,10 @@ class LoansWidget(GlassCard):
         self._hint.setWordWrap(True)
         self.body.addWidget(self._hint)
 
+        self._fetcher = TextFetcher(self)
+        self._fetcher.bytes_ready.connect(self._apply_bytes)
+        self._fetcher.failed.connect(self._failed)
+
         self._load_cache()
         self._timer = QTimer(self)
         self._timer.setInterval(12 * 60 * 60 * 1000)
@@ -183,17 +108,59 @@ class LoansWidget(GlassCard):
             self._data = []
 
     def _refresh(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._loading:
             return
+        self._loading = True
         self._updated.setText("Обновление…")
-        self._worker = _LoansWorker(self)
-        self._worker.ready.connect(self._apply)
-        self._worker.failed.connect(self._failed)
-        self._worker.finished.connect(self._worker_done)
-        self._worker.start()
+        self._fetcher.get(LOANS_URL, timeout_ms=30000)
 
-    def _worker_done(self) -> None:
-        self._worker = None
+    def _apply_bytes(self, payload: bytes) -> None:
+        self._loading = False
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            self._failed("Установите openpyxl: pip install openpyxl")
+            return
+        try:
+            workbook = load_workbook(BytesIO(payload), data_only=True, read_only=True)
+            try:
+                sheet = workbook["ставки_руб"]
+                rows = list(sheet.iter_rows(values_only=True))
+            finally:
+                workbook.close()
+
+            all_col = None
+            auto_col = None
+            for row in rows[:12]:
+                for index, value in enumerate(row):
+                    header = str(value or "").strip().lower()
+                    if "все виды кредитов" in header:
+                        all_col = index
+                    if "автокредиты" in header:
+                        auto_col = index
+            if all_col is None or auto_col is None:
+                raise ValueError("columns not found")
+
+            data = []
+            for row in rows:
+                month = row[0]
+                if not isinstance(month, str) or MONTH_RE.match(month.strip()) is None:
+                    continue
+                all_value = row[all_col] if all_col < len(row) else None
+                auto_value = row[auto_col] if auto_col < len(row) else None
+                if not isinstance(all_value, (int, float)):
+                    continue
+                if not isinstance(auto_value, (int, float)):
+                    continue
+                month_name = month.strip().split()[0]
+                data.append(
+                    (MONTHS[month_name], float(all_value), float(auto_value), month.strip())
+                )
+            if len(data) < 2:
+                raise ValueError("not enough rows")
+            self._apply(data[-12:], data[-1][3])
+        except Exception as exc:  # noqa: BLE001 — формат XLSX может меняться
+            self._failed(str(exc))
 
     def _apply(self, data: list, month: str) -> None:
         self._data = [
@@ -245,6 +212,7 @@ class LoansWidget(GlassCard):
         return f"{sign}{number} п.п. за месяц"
 
     def _failed(self, message: str) -> None:
+        self._loading = False
         if self._data:
             self._updated.setText("Нет соединения · последние данные")
         else:

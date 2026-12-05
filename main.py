@@ -657,6 +657,7 @@ class TextFetcher(QObject):
     """
 
     text_ready = pyqtSignal(str)
+    bytes_ready = pyqtSignal(bytes)
     failed = pyqtSignal(str)
 
     def __init__(self, parent: QObject | None = None):
@@ -698,6 +699,7 @@ class TextFetcher(QObject):
                 return
             raw = bytes(reply.readAll())
             encoding = str(reply.property("liquid_encoding") or "utf-8")
+            self.bytes_ready.emit(raw)
             self.text_ready.emit(raw.decode(encoding, "replace"))
         finally:
             reply.deleteLater()
