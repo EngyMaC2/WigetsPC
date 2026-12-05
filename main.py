@@ -5,6 +5,10 @@
 (acrylic/DWM) и карточки из матового тёмного стекла со скруглёнными углами,
 мягкими тенями и светлой рамкой-бликом.
 
+Интерфейс адаптивный: широкая сетка 3×2 перестраивается в вертикальный стек,
+шрифты/отступы/кнопки масштабируются вместе с окном, а при нехватке места
+включается прозрачная прокрутка вместо обрезки карточек.
+
 Дополнительно:
     * автозапуск через HKEY_CURRENT_USER\\...\\Run (переключатель в шапке);
     * сборка в один .exe через PyInstaller (см. build.bat), ресурсы ищутся
@@ -21,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -83,6 +88,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -99,7 +105,8 @@ COLOR_YELLOW = QColor(251, 191, 36)
 COLOR_RED = QColor(248, 113, 113)
 
 # Вся стилизация вынесена в QSS: карточки — полупрозрачное тёмное стекло
-# (rgba(30, 30, 30, 0.72)), тонкие границы, крупные радиусы скругления.
+# (rgba(25, 25, 25, 0.65)), тонкие границы, крупные радиусы скругления.
+# Все размеры в px масштабируются функцией scaled_stylesheet() при resize.
 APP_QSS = """
 QLabel {
     color: #E6E8EB;
@@ -234,7 +241,77 @@ QToolTip {
     border-radius: 8px;
     padding: 6px 10px;
 }
+
+/* Прозрачная область прокрутки: карточки не должны получить фон Qt */
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 0px;
+}
+QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 0.20);
+    border-radius: 3px;
+    min-height: 32px;
+}
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {
+    height: 0px;
+    background: transparent;
+}
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 6px;
+    margin: 0px;
+}
+QScrollBar::handle:horizontal {
+    background: rgba(255, 255, 255, 0.20);
+    border-radius: 3px;
+    min-width: 32px;
+}
+QScrollBar::add-line:horizontal,
+QScrollBar::sub-line:horizontal {
+    width: 0px;
+    background: transparent;
+}
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: transparent;
+}
 """
+
+# Базовый размер окна, от которого считается коэффициент масштабирования.
+DESIGN_WIDTH = 1240
+DESIGN_HEIGHT = 800
+MIN_SCALE = 0.72
+MAX_SCALE = 1.35
+
+_PX_PATTERN = re.compile(r"(\d+(?:\.\d+)?)px")
+
+
+def scaled_stylesheet(scale: float) -> str:
+    """Пересчитывает все px в QSS под текущий масштаб окна.
+
+    Так шрифты, отступы, радиусы и толщина прокрутки меняются вместе с окном,
+    а тонкие линии (1px) остаются тонкими.
+    """
+
+    def _scale_px(match: re.Match[str]) -> str:
+        value = float(match.group(1))
+        if value == 0:
+            return "0px"
+        if value <= 1:
+            return "1px"
+        return f"{max(1, round(value * scale))}px"
+
+    return _PX_PATTERN.sub(_scale_px, APP_QSS)
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +701,7 @@ class GlassCard(QFrame):
         self.setObjectName("card")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._radius = 20
 
         # Тень чёрного цвета с размытием 20px и смещением 0,0: карточка "парит"
         # над рабочим столом, не смещаясь визуально ни в одну сторону.
@@ -644,6 +722,17 @@ class GlassCard(QFrame):
         self.body.addWidget(label)
         return label
 
+    def apply_scale(self, scale: float) -> None:
+        """Масштабирует внутренние отступы карточки под размер окна."""
+        self._radius = max(10, round(20 * scale))
+        self.body.setContentsMargins(
+            max(8, round(22 * scale)),
+            max(8, round(18 * scale)),
+            max(8, round(22 * scale)),
+            max(8, round(20 * scale)),
+        )
+        self.body.setSpacing(max(4, round(12 * scale)))
+
     def paintEvent(self, event) -> None:
         # QGraphicsBlurEffect размывает только содержимое самого виджета, а не
         # рабочий стол за окном, поэтому настоящий blur фона делает DWM (акрил).
@@ -653,8 +742,9 @@ class GlassCard(QFrame):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         path = QPainterPath()
+        radius = max(6.0, self._radius - 1.0)
         path.addRoundedRect(
-            QRectF(self.rect()).adjusted(1, 1, -1, -1), 19, 19
+            QRectF(self.rect()).adjusted(1, 1, -1, -1), radius, radius
         )
         sheen = QLinearGradient(0, 0, 0, self.height())
         sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
@@ -674,6 +764,10 @@ class MetricBar(QWidget):
         self._anim = QPropertyAnimation(self, b"value", self)
         self._anim.setDuration(350)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def apply_scale(self, scale: float) -> None:
+        """Толщина бара растёт вместе с интерфейсом."""
+        self.setFixedHeight(max(5, round(8 * scale)))
 
     def setValue(self, value: float) -> None:  # camelCase — стиль Qt API
         value = max(0.0, min(100.0, float(value)))
@@ -729,6 +823,11 @@ class IconButton(QAbstractButton):
         self.setToolTip(tooltip)
         self.clicked.connect(callback)
 
+    def apply_scale(self, scale: float) -> None:
+        """Круглая кнопка и её иконка масштабируются вместе с окном."""
+        size = max(30, round(50 * scale))
+        self.setFixedSize(size, size)
+
     def enterEvent(self, event) -> None:
         self._hover = True
         self.update()
@@ -763,7 +862,7 @@ class IconButton(QAbstractButton):
             )
         )
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        size = 22.0
+        size = self.width() * 0.44
         icon_rect = QRectF(
             (self.width() - size) / 2.0, (self.height() - size) / 2.0, size, size
         )
@@ -861,6 +960,12 @@ class ToggleSwitch(QAbstractButton):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         super().setChecked(checked)
 
+    def apply_scale(self, scale: float) -> None:
+        """Переключатель уменьшается/увеличивается вместе с шапкой."""
+        self.setFixedSize(
+            max(30, round(42 * scale)), max(18, round(24 * scale))
+        )
+
     def setChecked(self, checked: bool) -> None:
         super().setChecked(checked)
         self._anim.stop()
@@ -941,6 +1046,7 @@ class ClockWidget(GlassCard):
         time_row.addStretch(1)
         self._time = QLabel("--:--")
         self._time.setObjectName("timeLabel")
+        self._time_px = 0
         self._seconds = QLabel("00")
         self._seconds.setObjectName("secondsLabel")
         time_row.addWidget(self._time)
@@ -961,6 +1067,21 @@ class ClockWidget(GlassCard):
         self._update_time()
         # Первый тик выравниваем по границе секунды, чтобы не «прыгали» секунды.
         QTimer.singleShot(1000 - datetime.now().microsecond // 1000, self._timer.start)
+
+    def set_time_font(self, px: int) -> None:
+        """Крупное время масштабируется от размера окна, а не от карточки.
+
+        Так нет обратной связи «шрифт → минимальная высота → шрифт»: значение
+        зависит только от ширины и высоты самого окна.
+        """
+        px = max(24, px)
+        if px == self._time_px:
+            return
+        self._time_px = px
+        self._time.setStyleSheet(
+            f"color: #FFFFFF; font-size: {px}px; font-weight: 200; "
+            f"letter-spacing: {max(1, px // 45)}px;"
+        )
 
     def _update_time(self) -> None:
         now = datetime.now()
@@ -988,6 +1109,7 @@ class FinanceWidget(GlassCard):
         self.body.addWidget(self._button)
 
         self._results: dict[str, QLabel] = {}
+        self._result_rows: list[QHBoxLayout] = []
         for key in ("Проценты за год", "Проценты за месяц", "Проценты за день"):
             row = QHBoxLayout()
             row.setSpacing(8)
@@ -1000,6 +1122,7 @@ class FinanceWidget(GlassCard):
             row.addStretch(1)
             row.addWidget(value)
             self.body.addLayout(row)
+            self._result_rows.append(row)
             self._results[key] = value
 
         self._hint = QLabel("")
@@ -1007,6 +1130,12 @@ class FinanceWidget(GlassCard):
         self.body.addWidget(self._hint)
 
         self.body.addStretch(1)
+
+    def apply_scale(self, scale: float) -> None:
+        super().apply_scale(scale)
+        self.body.setSpacing(max(4, round(8 * scale)))
+        for row in self._result_rows:
+            row.setSpacing(max(4, round(8 * scale)))
 
     def _add_input(self, caption: str, placeholder: str) -> QLineEdit:
         label = QLabel(caption)
@@ -1053,6 +1182,7 @@ class SystemWidget(GlassCard):
     def __init__(self, parent: QWidget | None = None):
         super().__init__("Система", parent)
 
+        self._metric_rows: list[QHBoxLayout] = []
         self._cpu_bar, self._cpu_value = self._add_metric("Процессор")
         self._ram_bar, self._ram_value = self._add_metric("Память")
         self._ram_detail = self.add_caption("")
@@ -1069,6 +1199,13 @@ class SystemWidget(GlassCard):
         self._timer.start()
         self._update_metrics()
 
+    def apply_scale(self, scale: float) -> None:
+        super().apply_scale(scale)
+        for bar in (self._cpu_bar, self._ram_bar):
+            bar.apply_scale(scale)
+        for row in self._metric_rows:
+            row.setSpacing(max(4, round(8 * scale)))
+
     def _add_metric(self, name: str) -> tuple[MetricBar, QLabel]:
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -1081,6 +1218,7 @@ class SystemWidget(GlassCard):
         row.addStretch(1)
         row.addWidget(value)
         self.body.addLayout(row)
+        self._metric_rows.append(row)
 
         bar = MetricBar()
         self.body.addWidget(bar)
@@ -1113,9 +1251,12 @@ class TempWidget(GlassCard):
 
         value_row = QHBoxLayout()
         value_row.setSpacing(10)
+        self._value_row = value_row
         value_row.addStretch(1)
         self._dot = QLabel("●")
-        self._dot.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
+        self._dot_font = 12
+        self._dot_color = COLOR_MUTED
+        self._update_dot_style()
         self._value = QLabel("N/A")
         self._value.setObjectName("bigValue")
         self._value.setStyleSheet(f"color: {COLOR_MUTED};")
@@ -1140,17 +1281,30 @@ class TempWidget(GlassCard):
         self._worker.unavailable.connect(self._on_unavailable)
         self._worker.start()
 
+    def _update_dot_style(self) -> None:
+        self._dot.setStyleSheet(
+            f"color: {self._dot_color}; font-size: {self._dot_font}px;"
+        )
+
+    def apply_scale(self, scale: float) -> None:
+        super().apply_scale(scale)
+        self._dot_font = max(8, round(12 * scale))
+        self._update_dot_style()
+        self._value_row.setSpacing(max(4, round(10 * scale)))
+
     def _on_reading(self, value: float) -> None:
         self._value.setText(f"{value:.1f} °C")
         self._value.setStyleSheet(f"color: {temp_color(value).name()};")
-        self._dot.setStyleSheet(f"color: {temp_color(value).name()}; font-size: 12px;")
+        self._dot_color = temp_color(value).name()
+        self._update_dot_style()
         self._hint.setVisible(False)
 
     def _on_unavailable(self) -> None:
         if self._value.text() != "N/A":
             self._value.setText("N/A")
             self._value.setStyleSheet(f"color: {COLOR_MUTED};")
-            self._dot.setStyleSheet(f"color: {COLOR_MUTED}; font-size: 12px;")
+            self._dot_color = COLOR_MUTED
+            self._update_dot_style()
         self._hint.show()
 
     def stop(self) -> None:
@@ -1310,12 +1464,22 @@ class LauncherWidget(GlassCard):
         self.body.addStretch(1)
         row = QHBoxLayout()
         row.setSpacing(8)
+        self._row = row
         row.addStretch(1)
+        self._buttons: list[IconButton] = []
         for kind, tooltip, callback in self.BUTTONS:
-            row.addWidget(IconButton(kind, tooltip, callback))
+            button = IconButton(kind, tooltip, callback)
+            self._buttons.append(button)
+            row.addWidget(button)
         row.addStretch(1)
         self.body.addLayout(row)
         self.body.addStretch(1)
+
+    def apply_scale(self, scale: float) -> None:
+        super().apply_scale(scale)
+        self._row.setSpacing(max(4, round(8 * scale)))
+        for button in self._buttons:
+            button.apply_scale(scale)
 
 
 # ---------------------------------------------------------------------------
@@ -1335,6 +1499,7 @@ class TitleBar(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 20, 0, 0)
         layout.setSpacing(6)
+        self._layout = layout
 
         title = QLabel("LIQUID GLASS")
         title.setObjectName("appTitle")
@@ -1361,7 +1526,6 @@ class TitleBar(QWidget):
             self.startup_toggle.toggled.connect(self._on_startup_toggled)
         layout.addWidget(self.startup_label)
         layout.addWidget(self.startup_toggle)
-        layout.addSpacing(6)
 
         minimize = QPushButton("—")
         minimize.setObjectName("windowButton")
@@ -1370,6 +1534,7 @@ class TitleBar(QWidget):
         minimize.setToolTip("Свернуть")
         minimize.clicked.connect(self._window.showMinimized)
         layout.addWidget(minimize)
+        self._minimize = minimize
 
         close = QPushButton("×")
         close.setObjectName("closeButton")
@@ -1378,6 +1543,23 @@ class TitleBar(QWidget):
         close.setToolTip("Закрыть")
         close.clicked.connect(self._window.close)
         layout.addWidget(close)
+        self._close = close
+
+    def apply_scale(self, scale: float) -> None:
+        """Шапка, переключатель и кнопки масштабируются вместе с окном."""
+        self.setFixedHeight(max(36, round(54 * scale)))
+        self._layout.setContentsMargins(
+            max(4, round(10 * scale)),
+            max(8, round(20 * scale)),
+            0,
+            max(2, round(4 * scale)),
+        )
+        self._layout.setSpacing(max(2, round(6 * scale)))
+        width = max(22, round(32 * scale))
+        height = max(18, round(26 * scale))
+        self._minimize.setFixedSize(width, height)
+        self._close.setFixedSize(width, height)
+        self.startup_toggle.apply_scale(scale)
 
     def _on_startup_toggled(self, enabled: bool) -> None:
         """Пишет/удаляет запись в реестре и откатывает переключатель при ошибке."""
@@ -1414,28 +1596,47 @@ class TitleBar(QWidget):
 
 
 class MainDashboard(QWidget):
-    """Главное окно: собирает карточки в сетку."""
+    """Главное окно: адаптивная сетка карточек и общий масштаб интерфейса."""
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Liquid Glass Dashboard")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.resize(1240, 800)
-        self.setMinimumSize(1120, 780)
+        # Минимум небольшой: при нехватке места появляется прокрутка, а не обрезка.
+        self.setMinimumSize(520, 420)
 
         self._blur_applied = False
         self._mask_size = None
+        self._mode = "wide"
+        self._scale = 1.0
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 0, 28, 28)
-        root.setSpacing(18)
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(28, 0, 28, 28)
+        self._root.setSpacing(18)
 
-        root.addWidget(TitleBar(self))
+        self.title_bar = TitleBar(self)
+        self._root.addWidget(self.title_bar)
 
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(20)
+        # Прокрутка вместо обрезки: если окно меньше минимальных размеров сетки,
+        # карточки остаются целыми, а не сжимаются до нечитаемого состояния.
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.viewport().setAttribute(
+            Qt.WidgetAttribute.WA_TranslucentBackground
+        )
+
+        self._content = QWidget()
+        self._content.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._content.setAutoFillBackground(False)
+
+        self._grid = QGridLayout(self._content)
+        self._grid.setContentsMargins(10, 10, 10, 10)
+        self._grid.setSpacing(20)
 
         self.clock = ClockWidget()
         self.finance = FinanceWidget()
@@ -1443,18 +1644,110 @@ class MainDashboard(QWidget):
         self.temperature = TempWidget()
         self.launcher = LauncherWidget()
 
-        grid.addWidget(self.clock, 0, 0, 1, 2)
-        grid.addWidget(self.temperature, 0, 2)
-        grid.addWidget(self.finance, 1, 0)
-        grid.addWidget(self.system, 1, 1)
-        grid.addWidget(self.launcher, 1, 2)
+        self._scroll.setWidget(self._content)
+        self._root.addWidget(self._scroll, 1)
+        self._build_grid("wide")
 
+        # resizeEvent приходит на каждый пиксель — пересчитываем адаптив с задержкой.
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.setInterval(60)
+        self._layout_timer.timeout.connect(self._apply_responsive)
+
+        # Стартовый размер задаём после создания таймера: resizeEvent уже может
+        # планировать пересчёт раскладки.
+        self.resize(DESIGN_WIDTH, DESIGN_HEIGHT)
+
+    def _build_grid(self, mode: str) -> None:
+        """Раскладывает карточки: широкая сетка 3×2 или вертикальный стек."""
+        cards = (
+            self.clock,
+            self.temperature,
+            self.finance,
+            self.system,
+            self.launcher,
+        )
+        for card in cards:
+            self._grid.removeWidget(card)
         for column in range(3):
-            grid.setColumnStretch(column, 1)
-        for row in range(2):
-            grid.setRowStretch(row, 1)
+            self._grid.setColumnStretch(column, 0)
+        for row in range(5):
+            self._grid.setRowStretch(row, 0)
 
-        root.addLayout(grid, 1)
+        if mode == "wide":
+            self._grid.addWidget(self.clock, 0, 0, 1, 2)
+            self._grid.addWidget(self.temperature, 0, 2)
+            self._grid.addWidget(self.finance, 1, 0)
+            self._grid.addWidget(self.system, 1, 1)
+            self._grid.addWidget(self.launcher, 1, 2)
+            # Одинаковые stretch-факторы: ячейки делят пространство поровну.
+            for column in range(3):
+                self._grid.setColumnStretch(column, 1)
+            for row in range(2):
+                self._grid.setRowStretch(row, 1)
+        else:
+            for row, card in enumerate(cards):
+                self._grid.addWidget(card, row, 0)
+                self._grid.setRowStretch(row, 1)
+            self._grid.setColumnStretch(0, 1)
+
+    @staticmethod
+    def _layout_mode(width: int, height: int) -> str:
+        """Широкая сетка только для достаточно большого ландшафтного окна."""
+        return "wide" if width >= 980 and width >= height * 1.15 else "stacked"
+
+    @staticmethod
+    def _compute_scale(width: int, height: int) -> float:
+        """Коэффициент масштаба интерфейса относительно базовых 1240×800."""
+        scale = min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT)
+        return max(MIN_SCALE, min(MAX_SCALE, scale))
+
+    def _apply_responsive(self) -> None:
+        width, height = self.width(), self.height()
+
+        mode = self._layout_mode(width, height)
+        if mode != self._mode:
+            self._mode = mode
+            self._build_grid(mode)
+            # После смены раскладки возвращаемся к началу, чтобы не оказаться
+            # в середине списка карточек.
+            self._scroll.verticalScrollBar().setValue(0)
+
+        scale = self._compute_scale(width, height)
+        if abs(scale - self._scale) >= 0.02:
+            self._scale = scale
+            app = QApplication.instance()
+            if app is not None:
+                # Один пересчёт QSS масштабирует шрифты, отступы и радиусы.
+                app.setStyleSheet(scaled_stylesheet(scale))
+            self._apply_widget_scale(scale)
+
+        # Часы: шрифт зависит от окна, а не от карточки, поэтому нет обратной
+        # связи «шрифт → минимальная высота → шрифт».
+        clock_px = max(30, min(160, int(min(width * 0.09, height * 0.13))))
+        self.clock.set_time_font(clock_px)
+
+    def _apply_widget_scale(self, scale: float) -> None:
+        self._root.setContentsMargins(
+            max(10, round(28 * scale)),
+            0,
+            max(10, round(28 * scale)),
+            max(10, round(28 * scale)),
+        )
+        self._root.setSpacing(max(6, round(18 * scale)))
+        self._grid.setContentsMargins(
+            *([max(4, round(10 * scale))] * 4)
+        )
+        self._grid.setSpacing(max(8, round(20 * scale)))
+        self.title_bar.apply_scale(scale)
+        for card in (
+            self.clock,
+            self.finance,
+            self.system,
+            self.temperature,
+            self.launcher,
+        ):
+            card.apply_scale(scale)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1463,6 +1756,8 @@ class MainDashboard(QWidget):
             # Вызывается после создания нативного окна (winId уже существует).
             enable_native_blur(self)
             self.update()
+        # Первичная раскладка/масштаб после того, как окно получило размер.
+        self._apply_responsive()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1471,6 +1766,8 @@ class MainDashboard(QWidget):
         if radius and self._mask_size != self.size():
             self._mask_size = self.size()
             _apply_round_mask(self, int(radius))
+        if hasattr(self, "_layout_timer"):
+            self._layout_timer.start()
 
     def paintEvent(self, event) -> None:
         # Главное окно полностью прозрачное: фон не заливается цветом.

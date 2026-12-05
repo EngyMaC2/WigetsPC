@@ -53,8 +53,20 @@ functions return `False`.
 - Temperature polling runs in `TemperatureWorker` (QThread). Always stop it via
   `TempWidget.stop()`; `closeEvent` and `app.aboutToQuit` already do this.
 - Qt stylesheet supports `letter-spacing` in Qt6 (verified).
-- Layout minimum is tied to card `minimumSizeHint()`: finance card needs ~332 px
-  of height, launcher row ~328 px of width. Window minimum is 1120x780.
+- Layout is adaptive: `MainDashboard._layout_mode()` switches between the wide
+  3×2 grid (width ≥ 980 and landscape) and a stacked single column. Cards live
+  in a transparent `QScrollArea`, so small windows scroll instead of clipping.
+  Window minimum is 520×420 on purpose; do not raise it back to 1120×780.
+- Scaling: `scaled_stylesheet(scale)` rewrites every `px` in `APP_QSS`
+  (fonts, paddings, radii) for the 0.72–1.35 range. Widgets sized in code
+  (`TitleBar`, `IconButton`, `MetricBar`, `ToggleSwitch`, card padding) expose
+  `apply_scale()`. Clock font is `min(width*0.09, height*0.13)`, clamped to
+  30–160 px, computed from the window (never from the card) to avoid layout
+  feedback loops.
+- `resizeEvent` only starts a 60 ms single-shot timer; the actual relayout runs
+  in `_apply_responsive()`. Keep it that way to avoid restyling on every pixel.
+- Stretch factors are equal per row/column (`setRowStretch` / `setColumnStretch`,
+  the QGridLayout equivalent of `setStretchFactor`) and are reset on rebuild.
 - Keep UI updates on QTimer; never block the GUI thread with WMI or sleeps.
 - Style values are fixed by the spec: card `rgba(25, 25, 25, 0.65)`, border
   `rgba(255,255,255,0.1)`, radius 20 px, shadow blur 20 px offset 0,0.
